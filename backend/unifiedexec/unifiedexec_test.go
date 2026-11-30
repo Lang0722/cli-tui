@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -436,5 +438,51 @@ func TestParseArgs(t *testing.T) {
 	}
 	if ClampExecYield(0) != DefaultExecYield || ClampExecYield(time.Millisecond) != MinYieldTime || ClampExecYield(time.Hour) != MaxYieldTime {
 		t.Fatal("exec yield")
+	}
+}
+
+// A relative workdir is relative to the session's directory, which
+// SetCwd changes for later commands.
+func TestWorkdirAndSetCwd(t *testing.T) {
+	m := newManager(t, newRecorder())
+	base := m.cfg.Cwd
+	if err := os.Mkdir(filepath.Join(base, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r, err := m.Exec(context.Background(), ExecRequest{CallID: "rel", Cmd: "pwd", Workdir: "sub", Login: noLogin()})
+	if err != nil || strings.TrimSpace(r.Output) != filepath.Join(base, "sub") {
+		t.Fatalf("relative workdir: %v %q", err, r.Output)
+	}
+	other := t.TempDir()
+	m.SetCwd(other)
+	if r := run(t, m, "pwd", 0, false); strings.TrimSpace(r.Output) != other {
+		t.Fatalf("after SetCwd: %q", r.Output)
+	}
+	r, err = m.Exec(context.Background(), ExecRequest{CallID: "abs", Cmd: "pwd", Workdir: base, Login: noLogin()})
+	if err != nil || strings.TrimSpace(r.Output) != base {
+		t.Fatalf("absolute workdir: %v %q", err, r.Output)
+	}
+}
+
+// List keeps only the end of a long output.
+func TestListOutputIsTheTail(t *testing.T) {
+	m := newManager(t, newRecorder())
+	r := run(t, m, `head -c 3000000 /dev/zero | tr '\0' x; echo; for i in $(seq 3000); do printf 'é'; done; echo; echo last line; sleep 30`, 500*time.Millisecond, false)
+	if !r.Running() {
+		t.Fatalf("not running: %+v", r)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		l := m.List()
+		if len(l) == 1 && strings.HasSuffix(l[0].Output, "last line\n") {
+			if out := l[0].Output; len(out) > infoOutputMax || out != "last line\n" {
+				t.Fatalf("output of %d bytes: %q", len(out), out[:min(len(out), 40)])
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("list %+v", l)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

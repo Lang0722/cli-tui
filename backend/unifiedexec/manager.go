@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -47,8 +48,9 @@ type Config struct {
 	// Shell runs the commands as Shell -lc CMD (-c without login).
 	// Default: $SHELL, else /bin/bash.
 	Shell string
-	// Cwd is where commands run without a workdir. Default: the current
-	// directory.
+	// Cwd is where commands run without a workdir, and what a relative
+	// workdir is relative to (Manager.SetCwd changes it). Default: the
+	// current directory.
 	Cwd string
 	// Env is the base environment (Env is set on top). Default:
 	// os.Environ().
@@ -105,6 +107,29 @@ func New(cfg Config) *Manager {
 	return &Manager{cfg: cfg, procs: map[int]*process{}, reserved: map[int]bool{}, maxProcs: MaxProcesses}
 }
 
+// SetCwd changes the directory later commands run in (the session's /cd).
+// Running processes keep theirs.
+func (m *Manager) SetCwd(dir string) {
+	m.mu.Lock()
+	m.cfg.Cwd = dir
+	m.mu.Unlock()
+}
+
+// workdir is where a command with workdir dir runs: Config.Cwd, or dir
+// resolved against it.
+func (m *Manager) workdir(dir string) string {
+	m.mu.Lock()
+	cwd := m.cfg.Cwd
+	m.mu.Unlock()
+	if dir == "" {
+		return cwd
+	}
+	if !filepath.IsAbs(dir) && cwd != "" {
+		return filepath.Join(cwd, dir)
+	}
+	return dir
+}
+
 // DeterministicIDs makes session IDs count up from 1000 (for tests).
 func (m *Manager) DeterministicIDs() {
 	m.mu.Lock()
@@ -116,7 +141,7 @@ func (m *Manager) DeterministicIDs() {
 type ExecRequest struct {
 	CallID string // the tool call; the process's events carry it
 	Cmd    string
-	// Workdir defaults to Config.Cwd.
+	// Workdir defaults to Config.Cwd; a relative one is relative to it.
 	Workdir string
 	// TTY runs the command in a pseudo-terminal, which keeps its stdin
 	// open for write_stdin. Without one stdin is /dev/null.
@@ -183,11 +208,7 @@ func (m *Manager) Exec(ctx context.Context, r ExecRequest) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	dir := r.Workdir
-	if dir == "" {
-		dir = m.cfg.Cwd
-	}
-	p, err := startProcess(m.argv(r), dir, append(slices.Clip(m.cfg.Env), Env...), r.TTY)
+	p, err := startProcess(m.argv(r), m.workdir(r.Workdir), append(slices.Clip(m.cfg.Env), Env...), r.TTY)
 	if err != nil {
 		m.unreserve(id)
 		return Result{}, &CreateProcessError{err}
@@ -387,7 +408,7 @@ func (m *Manager) List() []Info {
 	out := make([]Info, 0, len(ps))
 	for _, p := range ps {
 		info := Info{ProcessID: p.id, CallID: p.callID, Command: p.command, Cmd: p.cmdline, Cwd: p.cwd,
-			TTY: p.tty, StartedAt: p.started, Output: tailLines(p.output(), infoOutputMax)}
+			TTY: p.tty, StartedAt: p.started, Output: tailLines(p.outputTail(infoOutputMax+1), infoOutputMax)}
 		if p.cmd.Process != nil {
 			info.PID = p.cmd.Process.Pid
 		}
@@ -396,13 +417,15 @@ func (m *Manager) List() []Info {
 	return out
 }
 
+// tailLines is the end of s, at most n bytes, from a line start when s
+// is longer (or from a character start when its last n bytes hold no
+// newline), as valid UTF-8.
 func tailLines(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	s = s[len(s)-n:]
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		return s[i+1:]
+	if len(s) > n {
+		s = s[len(s)-n:]
+		if i := strings.IndexByte(s, '\n'); i >= 0 {
+			s = s[i+1:]
+		}
 	}
 	return strings.ToValidUTF8(s, "")
 }

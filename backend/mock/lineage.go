@@ -18,6 +18,9 @@ func (b *Backend) changeDir(l *live, cwd string) {
 	b.mu.Lock()
 	b.cwd = cwd
 	l.f.Meta.Cwd = cwd
+	if l.term != nil {
+		l.term.m.SetCwd(cwd) // the agent's next commands run there
+	}
 	var err error
 	if l.f.Meta.Messages > 0 { // an unused session isn't saved yet
 		l.f.Meta.UpdatedAt = time.Now()

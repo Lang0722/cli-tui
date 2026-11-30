@@ -2,9 +2,11 @@ package mock
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
+	"agenttui/backend/unifiedexec"
 	"agenttui/protocol"
 )
 
@@ -101,5 +103,25 @@ func TestMockAnnouncesTheFreshSessionID(t *testing.T) {
 	next := lastConfigured(t, collect(b, configuredEv, 2*time.Second))
 	if next.SessionID == "" || next.SessionID == first.SessionID {
 		t.Errorf("/new announced %q after %q", next.SessionID, first.SessionID)
+	}
+}
+
+// /cd moves where the agent's later commands run, also once the
+// session's terminal manager exists.
+func TestMockChangeDirectoryMovesCommands(t *testing.T) {
+	w, _ := newLoggedWatcher(t)
+	w.b.mu.Lock()
+	l := w.b.attached
+	w.b.mu.Unlock()
+	m := w.b.execFor(l)
+	dir := t.TempDir()
+	w.submit(protocol.ChangeDirectory{Cwd: dir})
+	w.until(func(e protocol.Event) bool {
+		sc, ok := e.Msg.(protocol.SessionConfigured)
+		return ok && sc.Cwd == dir
+	}, 2*time.Second)
+	r, err := m.Exec(context.Background(), unifiedexec.ExecRequest{CallID: "c", Cmd: "pwd"})
+	if err != nil || strings.TrimSpace(r.Output) != dir {
+		t.Fatalf("pwd after /cd: %v %q", err, r.Output)
 	}
 }

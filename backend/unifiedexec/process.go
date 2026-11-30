@@ -153,6 +153,21 @@ func (p *process) output() string {
 	return string(p.transcript.withMarker())
 }
 
+// outputTail is the last n bytes of the output (without copying the rest:
+// List calls it for every process).
+func (p *process) outputTail(n int) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	t := &p.transcript
+	if len(t.tail) >= n {
+		return string(t.tail[len(t.tail)-n:])
+	}
+	// The tail is short only while nothing was omitted: head and tail are
+	// contiguous.
+	head := t.head[max(0, len(t.head)-(n-len(t.tail))):]
+	return string(head) + string(t.tail)
+}
+
 // terminate kills the process group. The output is closed shortly after,
 // even if something outside the group still holds it open.
 func (p *process) terminate() {

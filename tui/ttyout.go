@@ -6,7 +6,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
+
+	"github.com/charmbracelet/x/ansi"
 )
 
 // ttyOut is the program's output, adjusted for two bugs of VTE 0.52, the
@@ -39,10 +42,32 @@ import (
 type ttyOut struct {
 	f   *os.File
 	vte int // VTE_VERSION, 0 when not VTE
+	// alt follows the alternate screen in what was written (nil: not
+	// tracked); onAlt is called when it changes.
+	alt   *atomic.Bool
+	onAlt func()
 }
 
 func newTTYOut(f *os.File) ttyOut {
-	return ttyOut{f: f, vte: vteVersion(os.Getenv("VTE_VERSION"))}
+	return ttyOut{f: f, vte: vteVersion(os.Getenv("VTE_VERSION")), alt: new(atomic.Bool)}
+}
+
+// inAlt reports whether the terminal shows the alternate screen.
+func (o ttyOut) inAlt() bool { return o.alt != nil && o.alt.Load() }
+
+// trackAlt notes switches to and from the alternate screen in p.
+func (o ttyOut) trackAlt(p []byte) {
+	if o.alt == nil {
+		return
+	}
+	enter := bytes.LastIndex(p, []byte(ansi.SetModeAltScreenSaveCursor))
+	leave := bytes.LastIndex(p, []byte(ansi.ResetModeAltScreenSaveCursor))
+	if enter < 0 && leave < 0 {
+		return
+	}
+	if o.alt.Swap(enter > leave) != (enter > leave) && o.onAlt != nil {
+		o.onAlt()
+	}
 }
 
 func (o ttyOut) Read(p []byte) (int, error) { return o.f.Read(p) }
@@ -71,6 +96,7 @@ func (o ttyOut) Write(p []byte) (int, error) {
 	if _, err := o.f.Write(q); err != nil {
 		return 0, err
 	}
+	o.trackAlt(p) // after the write: the switch is on the screen
 	return len(p), nil
 }
 

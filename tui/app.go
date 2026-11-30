@@ -90,6 +90,7 @@ func Run(ctx context.Context, opts Options) error {
 		testHookModel(m)
 	}
 	out := newTTYOut(os.Stdout)
+	m.out.inAlt, out.onAlt = out.inAlt, m.out.signal
 	popts := []tea.ProgramOption{tea.WithContext(ctx), tea.WithOutput(out)}
 	if out.vte > 0 && out.vte < 3600 && colorprofile.Detect(os.Stdout, os.Environ()) == colorprofile.TrueColor {
 		// VTE 0.34 has no 24-bit color: it reads "38;2;r;g;b" as
@@ -102,7 +103,7 @@ func Run(ctx context.Context, opts Options) error {
 	// the top of the live frame, and the frame drawn for printedMsg moves
 	// it back and shows it, so it doesn't flash above the composer.
 	insert := func(a ...any) { p.Println(hideCursor + fmt.Sprint(a...)) }
-	go m.out.run(insert, func() { p.Send(printedMsg{}) })
+	go m.out.run(insert, func() { p.Send(printedMsg{handed: m.out.handedCount()}) })
 	_, err := p.Run()
 	m.out.stop()
 	// Bubble Tea only re-shows a cursor it hid itself.
@@ -125,7 +126,9 @@ var errBackendClosed = errors.New("the backend exited (its event stream closed)"
 // an input method's preedit text, drawn there) stayed above the composer
 // until something else changed. Answering it with a frame that differs
 // invisibly makes Bubble Tea redraw and put the cursor back.
-type printedMsg struct{}
+type printedMsg struct {
+	handed uint64 // the inserts handed over before it: all are written
+}
 
 const (
 	hideCursor = "\x1b[?25l"
@@ -197,6 +200,7 @@ type model struct {
 	out           *printer
 	printedAny    bool
 	printSeq      uint64 // counts printedMsg so the next frame differs
+	printAcked    uint64 // inserts known to be written (printedMsg.handed)
 	sepPrinted    bool   // the blank row that separates the next cell is already printed
 	overlayTall   bool   // the last frame's overlay covered most of the screen
 	send          func(tea.Msg)
@@ -1020,6 +1024,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case printedMsg:
 		m.printSeq++
+		m.printAcked = max(m.printAcked, msg.handed)
 		return m, nil
 	case tea.BackgroundColorMsg:
 		m.st.SetBackground(msg.Color)
@@ -2520,6 +2525,12 @@ func (m *model) View() tea.View {
 	if m.quitting {
 		return tea.NewView("")
 	}
+	// An alt-screen view waits until every insert handed to the program has
+	// been written: one written after the switch would be lost in the alt
+	// buffer (see printer). Meanwhile the inline frame stays.
+	if m.out.handedCount() != m.printAcked {
+		return m.inlineView()
+	}
 	if m.pager != nil {
 		v := tea.NewView(m.pager.render(m.width, m.height))
 		v.AltScreen = true
@@ -2546,6 +2557,12 @@ func (m *model) View() tea.View {
 		v.WindowTitle = m.title()
 		return v
 	}
+	return m.inlineView()
+}
+
+// inlineView is the frame under the scrollback: live cells, status,
+// composer and footer.
+func (m *model) inlineView() tea.View {
 	w := m.width
 	st := m.st
 	var bottom []Line

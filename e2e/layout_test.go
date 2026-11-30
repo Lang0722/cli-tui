@@ -176,3 +176,55 @@ func TestAltScreenViewsKeepTurnOutput(t *testing.T) {
 		}
 	}
 }
+
+// answerLines is what a turn printed: the scrollback from the prompt to
+// the composer, without the elapsed-time separator.
+func answerLines(all, prompt string) []string {
+	i := strings.Index(all, "› "+prompt)
+	j := strings.LastIndex(all, "› Ask Agent to do anything")
+	if i < 0 || j < i {
+		return nil
+	}
+	var out []string
+	for _, l := range strings.Split(all[i:j], "\n") {
+		if l = strings.TrimRight(l, " "); l != "" && !strings.Contains(l, "Worked for") {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// Toggling the transcript pager while an answer streams loses no line of
+// it: an insert written after the switch to the alternate screen (or
+// before the switch back) would land in the alt buffer and vanish.
+func TestPagerTogglesWhileStreamingKeepEveryLine(t *testing.T) {
+	t.Parallel()
+	ref := start(t, opts{reset: true})
+	ref.submit("markdown")
+	ref.running()
+	ref.waitIdle()
+	ref.waitScreen("› Ask Agent to do anything")
+	want := answerLines(ref.all(), "markdown")
+	if len(want) < 20 {
+		t.Fatalf("reference answer too short:\n%s", strings.Join(want, "\n"))
+	}
+	for round := range 3 {
+		s := start(t, opts{reset: true})
+		s.submit("markdown")
+		s.running()
+		for s.busy() {
+			s.keys("C-t")
+			time.Sleep(time.Duration(20+15*round) * time.Millisecond)
+			s.keys("q")
+			time.Sleep(time.Duration(10+10*round) * time.Millisecond)
+		}
+		s.waitIdle()
+		s.poll("the main screen", func() bool { return !s.altScreen() })
+		s.waitScreen("› Ask Agent to do anything")
+		got := answerLines(s.all(), "markdown")
+		if strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("round %d: scrollback differs (%d lines, want %d)\n--- got\n%s\n--- want\n%s", round, len(got), len(want),
+				strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+	}
+}

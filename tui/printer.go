@@ -29,7 +29,14 @@ import (
 //     gap under the composer). Each line waits until it has been queued for
 //     a couple of frames (settle), so that flush happens first.
 //   - Inserts while the alternate screen (Ctrl+T pager) is shown would be
-//     written into the alt buffer and lost, so printing can be held.
+//     written into the alt buffer and lost, so printing is held while an
+//     alt-screen view is open. An insert is written when the event loop
+//     handles it, the switch to or from the alt screen when a frame is
+//     flushed (on a ticker): both ways round, timing cannot order them.
+//     Opening: View shows an alt-screen view only once every line handed
+//     over has been inserted (handed, acknowledged by printedMsg).
+//     Closing: output resumes once the terminal has left the alt screen
+//     (inAlt, from the output stream).
 type printer struct {
 	mu      sync.Mutex
 	cond    *sync.Cond
@@ -40,9 +47,15 @@ type printer struct {
 	stopped bool
 	// resumeAt delays output after an alternate-screen view closes, until
 	// the frame that leaves the alt screen has been drawn: printed sooner,
-	// the lines would land in the alt buffer and vanish with it.
-	resumeAt time.Time
-	wake     chan struct{}
+	// the lines would land in the alt buffer and vanish with it. With
+	// inAlt (the real terminal) output waits for that frame instead, up
+	// to altLeaveTimeout.
+	resumeAt   time.Time
+	releasedAt time.Time
+	inAlt      func() bool
+	// handed counts the inserts handed to the program.
+	handed uint64
+	wake   chan struct{}
 	// rows the live frame took in the last two frames, when that changed,
 	// and the terminal size (noteFrame); a batch must fit in the rows above
 	// the frame
@@ -96,6 +109,7 @@ func (p *printer) hold(r holdReason, on bool) {
 	} else {
 		if p.held&r&altHolds != 0 {
 			p.resumeAt = time.Now().Add(frameFlush)
+			p.releasedAt = time.Now()
 		}
 		p.held &^= r
 	}
@@ -109,6 +123,7 @@ func (p *printer) releaseAll() {
 	p.mu.Lock()
 	if p.held&altHolds != 0 {
 		p.resumeAt = time.Now().Add(frameFlush)
+		p.releasedAt = time.Now()
 	}
 	p.held = 0
 	p.mu.Unlock()
@@ -202,8 +217,14 @@ func (p *printer) run(println func(...any), printed func()) {
 				break
 			}
 			wait := settle - time.Since(p.queued[0])
-			if w := time.Until(p.resumeAt); w > wait {
-				wait = w
+			if p.inAlt == nil {
+				if w := time.Until(p.resumeAt); w > wait {
+					wait = w
+				}
+			} else if p.inAlt() && time.Since(p.releasedAt) < altLeaveTimeout {
+				// The frame that leaves the alt screen is not out yet
+				// (the output stream signals when it is).
+				wait = max(wait, altPoll)
 			}
 			if wait > 0 {
 				p.mu.Unlock()
@@ -224,6 +245,7 @@ func (p *printer) run(println func(...any), printed func()) {
 			lines := p.queue[:n]
 			p.queue, p.queued = p.queue[n:], p.queued[n:]
 			p.busy = true
+			p.handed++
 			p.mu.Unlock()
 
 			text := strings.Join(lines, "\n")
@@ -234,6 +256,21 @@ func (p *printer) run(println func(...any), printed func()) {
 			unsignaled = true
 		}
 	}
+}
+
+// altLeaveTimeout bounds the wait for the terminal to leave the alt
+// screen; altPoll is how often that wait looks again (the output stream
+// also wakes it).
+const (
+	altLeaveTimeout = 2 * time.Second
+	altPoll         = 10 * time.Millisecond
+)
+
+// handedCount is how many inserts were handed to the program.
+func (p *printer) handedCount() uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.handed
 }
 
 // drained blocks until everything queued has been handed to the program,

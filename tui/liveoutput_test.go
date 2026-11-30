@@ -2,6 +2,8 @@ package tui
 
 import (
 	"fmt"
+	"math/rand"
+	"reflect"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -74,3 +76,34 @@ func TestLiveOutputCapsEndlessLine(t *testing.T) {
 }
 
 func plainRows(ls []Line) string { return sanitize(renderLines(ls)) }
+
+// The cached Ctrl+T rows of running output are exactly what rendering all
+// of it would give, frame after frame (partial lines, blank tails, width
+// changes, and past the budget).
+func TestTranscriptRowsMatchFullRender(t *testing.T) {
+	st := newStyles()
+	r := rand.New(rand.NewSource(7))
+	pieces := []string{"compiling ", "pkg/thing", " ok", "\n", "\n\n", "  ", "\t", "\x1b[31mred\x1b[0m", "世界", strings.Repeat("long ", 30)}
+	for run := 0; run < 20; run++ {
+		var o liveOutput
+		width := 20 + r.Intn(60)
+		for f := 0; f < 150; f++ {
+			var b strings.Builder
+			for k := r.Intn(8); k >= 0; k-- {
+				b.WriteString(pieces[r.Intn(len(pieces))])
+			}
+			if run == 19 && f == 140 {
+				b.WriteString(strings.Repeat("x y\n", liveOutputMaxBytes/4)) // go past the budget
+			}
+			o.push(b.String())
+			if r.Intn(30) == 0 {
+				width = 20 + r.Intn(60)
+			}
+			got := o.transcriptRows(width, st, false)
+			want := outputLines(o.view(), width, st, false, outputFull)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("run %d frame %d width %d: %d cached rows, %d rendered", run, f, width, len(got), len(want))
+			}
+		}
+	}
+}

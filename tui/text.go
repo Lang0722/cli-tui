@@ -30,6 +30,10 @@ type Line []Span
 func S(text string, st lipgloss.Style) Span { return Span{Text: text, Style: &st} }
 func P(text string) Span                    { return Span{Text: text, Style: plainStyle} }
 
+// Sp is S for a style that is already shared and never modified, like the
+// fields of Styles (&st.Dim): no copy of the style per span.
+func Sp(text string, st *lipgloss.Style) Span { return Span{Text: text, Style: st} }
+
 // ptrStyle boxes a derived style for a Span.
 func ptrStyle(s lipgloss.Style) *lipgloss.Style { return &s }
 
@@ -334,12 +338,16 @@ type token struct {
 	text  string
 	style *lipgloss.Style
 	space bool
+	// src and off locate text in the wrapped line (l[src].Text[off:]), so
+	// adjacent pieces of one span join back into one span; src is -1 for
+	// text that is not a slice of a span (expanded tabs).
+	src, off int
 }
 
 func tokenize(l Line) []token {
-	var toks []token
-	for _, s := range l {
-		t := s.Text
+	toks := make([]token, 0, 2*len(l)+8)
+	for k, s := range l {
+		t, off := s.Text, 0
 		for t != "" {
 			i := strings.IndexAny(t, " \t")
 			if i == 0 {
@@ -347,23 +355,58 @@ func tokenize(l Line) []token {
 				for j < len(t) && (t[j] == ' ' || t[j] == '\t') {
 					j++
 				}
-				toks = append(toks, token{strings.ReplaceAll(t[:j], "\t", "    "), s.Style, true})
-				t = t[j:]
+				tok := token{t[:j], s.Style, true, k, off}
+				if strings.IndexByte(tok.text, '\t') >= 0 {
+					tok.text, tok.src = strings.ReplaceAll(tok.text, "\t", "    "), -1
+				}
+				toks = append(toks, tok)
+				t, off = t[j:], off+j
 				continue
 			}
 			if i < 0 {
 				i = len(t)
 			}
-			toks = append(toks, token{t[:i], s.Style, false})
-			t = t[i:]
+			toks = append(toks, token{t[:i], s.Style, false, k, off})
+			t, off = t[i:], off+i
 		}
 	}
 	return toks
 }
 
+// fits reports whether l can be one row of the given width as it is: what
+// Wrap would return for it, minus empty spans. Tabs (expanded by Wrap),
+// newlines and trailing spaces (dropped by Wrap) need the full path.
+func (l Line) fits(width int) bool {
+	w, last := 0, ""
+	for _, s := range l {
+		if strings.ContainsAny(s.Text, "\t\n") {
+			return false
+		}
+		if s.Text != "" {
+			w += strw(s.Text)
+			last = s.Text
+		}
+		if w > width {
+			return false
+		}
+	}
+	return !strings.HasSuffix(last, " ")
+}
+
 // Wrap word-wraps a line to width. first is prepended to the first output
 // row and rest to every continuation row (their widths are accounted for).
 func Wrap(l Line, width int, first, rest Line) []Line {
+	fw, rw := first.Width(), rest.Width()
+	if width-fw >= 1 && width-rw >= 1 && l.fits(width-fw) {
+		row := make(Line, 0, len(first)+len(l))
+		row = append(row, first...)
+		for _, s := range l {
+			if s.Text != "" {
+				row = append(row, s)
+			}
+		}
+		return []Line{row}
+	}
 	// A newline in the text is a hard break (continuation rows use rest).
 	for i, sp := range l {
 		if j := strings.IndexByte(sp.Text, '\n'); j >= 0 {
@@ -372,7 +415,6 @@ func Wrap(l Line, width int, first, rest Line) []Line {
 			return append(Wrap(head, width, first, rest), Wrap(tail, width, rest, rest)...)
 		}
 	}
-	fw, rw := first.Width(), rest.Width()
 	if width-fw < 1 || width-rw < 1 {
 		first, rest, width = fitPrefixes(first, rest, width)
 		fw, rw = first.Width(), rest.Width()
@@ -382,6 +424,21 @@ func Wrap(l Line, width int, first, rest Line) []Line {
 	avail := width - fw
 	curw := 0
 	pendingSpace := []token{}
+	// The last span appended to cur, when it is a slice of l[lastSrc]
+	// ending at lastEnd: the next piece of that span extends it.
+	lastSrc, lastStart, lastEnd := -1, 0, 0
+	add := func(t token, text string, from int) {
+		if text == "" {
+			return
+		}
+		if t.src >= 0 && t.src == lastSrc && t.off+from == lastEnd {
+			lastEnd += len(text)
+			cur[len(cur)-1].Text = l[t.src].Text[lastStart:lastEnd]
+			return
+		}
+		cur = append(cur, Span{text, t.style})
+		lastSrc, lastStart, lastEnd = t.src, t.off+from, t.off+from+len(text)
+	}
 
 	newRow := func() {
 		out = append(out, cur)
@@ -389,6 +446,7 @@ func Wrap(l Line, width int, first, rest Line) []Line {
 		avail = width - rw
 		curw = 0
 		pendingSpace = pendingSpace[:0]
+		lastSrc = -1
 	}
 
 	// Adjacent non-space tokens from different spans form one word: a style
@@ -417,11 +475,11 @@ func Wrap(l Line, width int, first, rest Line) []Line {
 		}
 		if curw+spw+tw <= avail {
 			for _, s := range pendingSpace {
-				cur = append(cur, Span{s.text, s.style})
+				add(s, s.text, 0)
 			}
 			pendingSpace = pendingSpace[:0]
 			for _, p := range word {
-				cur = append(cur, Span{p.text, p.style})
+				add(p, p.text, 0)
 			}
 			curw += spw + tw
 			continue
@@ -433,23 +491,23 @@ func Wrap(l Line, width int, first, rest Line) []Line {
 			// clamped so at least one cell is left for the text
 			for _, s := range pendingSpace {
 				sp := takeWidth(s.text, max(0, avail-1-curw))
-				cur = append(cur, Span{sp, s.style})
+				add(s, sp, 0)
 				curw += strw(sp)
 			}
 			pendingSpace = pendingSpace[:0]
 		}
 		for _, p := range word {
-			text := p.text
+			text, from := p.text, 0
 			for strw(text) > avail-curw {
 				head, tail := splitWidth(text, avail-curw)
 				if strw(head) <= avail-curw || curw == 0 {
-					cur = append(cur, Span{head, p.style})
-					text = tail
+					add(p, head, from)
+					text, from = tail, from+len(head)
 				}
 				newRow()
 			}
 			if text != "" {
-				cur = append(cur, Span{text, p.style})
+				add(p, text, from)
 				curw += strw(text)
 			}
 		}

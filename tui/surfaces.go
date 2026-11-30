@@ -346,7 +346,7 @@ func (m *model) statusLineFor(ids []string, colors bool, value func(string) stri
 			continue
 		}
 		if len(l) > 0 {
-			l = append(l, S(" · ", m.st.Dim))
+			l = append(l, Sp(" · ", &m.st.Dim))
 		}
 		style := m.st.Dim
 		if colors {
@@ -368,9 +368,9 @@ func (m *model) statusLineRow(w int) Line {
 	if a := m.footerAgentLabel(); a != "" {
 		// Codex appends the watched agent to the status line.
 		if len(l) > 0 {
-			l = append(l, S(" · ", m.st.Dim))
+			l = append(l, Sp(" · ", &m.st.Dim))
 		}
-		l = append(l, S(a, m.st.Dim))
+		l = append(l, Sp(a, &m.st.Dim))
 	}
 	if len(l) == 0 {
 		return nil
@@ -625,7 +625,7 @@ func (m *model) surfacePreview() Line {
 		if !slicesContains(ids, "activity") {
 			t = m.titleFor(ids, false)
 		}
-		return L(S(t, m.st.Plain))
+		return L(Sp(t, &m.st.Plain))
 	}
 	return m.statusLineFor(ids, p.colors, func(id string) string {
 		if v := m.itemValue(id, false); v != "" {

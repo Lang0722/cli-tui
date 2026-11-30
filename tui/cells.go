@@ -24,9 +24,9 @@ type headerCell struct {
 }
 
 func (c headerCell) Lines(width int, st *Styles) []Line {
-	title := L(S(">_ ", st.Dim), S(sanitizeLine(c.agent), st.Bold))
+	title := L(Sp(">_ ", &st.Dim), Sp(sanitizeLine(c.agent), &st.Bold))
 	if c.version != "" {
-		title = append(title, S(" (v"+sanitizeLine(c.version)+")", st.Dim))
+		title = append(title, Sp(" (v"+sanitizeLine(c.version)+")", &st.Dim))
 	}
 	model := sanitizeLine(c.model)
 	if c.effort != "" {
@@ -35,33 +35,33 @@ func (c headerCell) Lines(width int, st *Styles) []Line {
 	body := []Line{
 		title,
 		{},
-		L(S("model:     ", st.Dim), P(model), S("   /model to change", st.Dim)),
-		L(S("directory: ", st.Dim), P(sanitizeLine(tildePath(c.cwd)))),
+		L(Sp("model:     ", &st.Dim), P(model), Sp("   /model to change", &st.Dim)),
+		L(Sp("directory: ", &st.Dim), P(sanitizeLine(tildePath(c.cwd)))),
 	}
 	inner := 0
 	for _, l := range body {
 		inner = max(inner, l.Width())
 	}
 	inner = min(inner, max(width-4, 10))
-	out := []Line{L(S("╭"+strings.Repeat("─", inner+2)+"╮", st.Dim))}
+	out := []Line{L(Sp("╭"+strings.Repeat("─", inner+2)+"╮", &st.Dim))}
 	for _, l := range body {
 		l = l.Truncate(inner)
 		pad := inner - l.Width()
-		row := L(S("│ ", st.Dim))
+		row := L(Sp("│ ", &st.Dim))
 		row = append(row, l...)
-		row = append(row, P(strings.Repeat(" ", pad)), S(" │", st.Dim))
+		row = append(row, P(strings.Repeat(" ", pad)), Sp(" │", &st.Dim))
 		out = append(out, row)
 	}
-	out = append(out, L(S("╰"+strings.Repeat("─", inner+2)+"╯", st.Dim)))
+	out = append(out, L(Sp("╰"+strings.Repeat("─", inner+2)+"╯", &st.Dim)))
 	out = append(out, Line{})
 	// The help rows wrap on narrow terminals (Codex wraps history rows).
 	help := func(l Line) { out = append(out, Wrap(l, width, L(P("  ")), L(P("  ")))...) }
-	help(L(S("To get started, describe a task or try one of these commands:", st.Dim)))
+	help(L(Sp("To get started, describe a task or try one of these commands:", &st.Dim)))
 	out = append(out, Line{})
-	help(L(S("/init", st.Plain), S(" - create an AGENTS.md file with instructions", st.Dim)))
-	help(L(S("/status", st.Plain), S(" - show current session configuration", st.Dim)))
-	help(L(S("/diff", st.Plain), S(" - show git diff (including untracked files)", st.Dim)))
-	help(L(S("?", st.Plain), S(" - keyboard shortcuts", st.Dim)))
+	help(L(Sp("/init", &st.Plain), Sp(" - create an AGENTS.md file with instructions", &st.Dim)))
+	help(L(Sp("/status", &st.Plain), Sp(" - show current session configuration", &st.Dim)))
+	help(L(Sp("/diff", &st.Plain), Sp(" - show git diff (including untracked files)", &st.Dim)))
+	help(L(Sp("?", &st.Plain), Sp(" - keyboard shortcuts", &st.Dim)))
 	return out
 }
 
@@ -94,7 +94,7 @@ func (c userCell) Lines(width int, st *Styles) []Line {
 	band := st.HistoryBg
 	out = append(out, Line{}.Fill(width, band))
 	for i := 1; i <= len(c.images); i++ {
-		out = append(out, L(P("  "), S(fmt.Sprintf("[Image #%d]", i), st.Accent)).Fill(width, band))
+		out = append(out, L(P("  "), Sp(fmt.Sprintf("[Image #%d]", i), &st.Accent)).Fill(width, band))
 	}
 	if len(c.images) > 0 {
 		out = append(out, Line{}.Fill(width, band))
@@ -122,7 +122,7 @@ func (c userCell) Lines(width int, st *Styles) []Line {
 type agentCell struct{ md string }
 
 func (c agentCell) Lines(width int, st *Styles) []Line {
-	return wrapMarkdown(RenderMarkdown(c.md, st, width-2), width, L(S("• ", st.Plain)), L(P("  ")))
+	return wrapMarkdown(RenderMarkdown(c.md, st, width-2), width, L(Sp("• ", &st.Plain)), L(P("  ")))
 }
 
 // reasoningCell is transcript-only in Codex: it shows in Ctrl+T, not in
@@ -136,7 +136,7 @@ func (c reasoningCell) Lines(width int, st *Styles) []Line {
 	for i := range md {
 		md[i].Line = st.reasoningTint(md[i].Line)
 	}
-	return wrapMarkdown(md, width, L(S("• ", st.Dim)), L(P("  ")))
+	return wrapMarkdown(md, width, L(Sp("• ", &st.Dim)), L(P("  ")))
 }
 
 // splitReasoningParts splits reasoning sections into the status header
@@ -194,23 +194,23 @@ type textCell struct {
 func (c textCell) Lines(width int, st *Styles) []Line {
 	out := Wrap(c.body, width, L(c.bullet, P(" ")), L(P("  ")))
 	for i, d := range c.detail {
-		f := L(S("  └ ", st.Dim))
+		f := L(Sp("  └ ", &st.Dim))
 		if i > 0 {
 			f = L(P("    "))
 		}
-		out = append(out, Wrap(L(S(d, st.Dim)), width, f, L(P("    ")))...)
+		out = append(out, Wrap(L(Sp(d, &st.Dim)), width, f, L(P("    ")))...)
 	}
 	return out
 }
 
 func infoCell(st *Styles, msg string) Cell {
-	return textCell{bullet: S("•", st.Dim), body: L(S(sanitize(msg), st.Dim))}
+	return textCell{bullet: Sp("•", &st.Dim), body: L(Sp(sanitize(msg), &st.Dim))}
 }
 func errorCell(st *Styles, msg string) Cell {
-	return textCell{bullet: S("■", st.Red), body: L(S(sanitize(msg), st.Red))}
+	return textCell{bullet: Sp("■", &st.Red), body: L(Sp(sanitize(msg), &st.Red))}
 }
 func warningCell(st *Styles, msg string) Cell {
-	return textCell{bullet: S("⚠", st.Magenta), body: L(S(sanitize(msg), st.Plain))}
+	return textCell{bullet: Sp("⚠", &st.Magenta), body: L(Sp(sanitize(msg), &st.Plain))}
 }
 
 // separatorCell is Codex' turn footer: "Worked for 1m 05s • 14:02" (the
@@ -229,7 +229,7 @@ func (c separatorCell) Lines(width int, st *Styles) []Line {
 	case c.at.YearDay() != now.YearDay():
 		when = c.at.Format("Jan 2 at ") + when
 	}
-	return Wrap(L(S("Worked for "+fmtWorked(c.elapsed)+" • "+when, st.Dim)), width, L(P("  ")), L(P("  ")))
+	return Wrap(L(Sp("Worked for "+fmtWorked(c.elapsed)+" • "+when, &st.Dim)), width, L(P("  ")), L(P("  ")))
 }
 
 // fmtWorked is Codex' separator duration: "<1s", "5s", "2m 5s", "1h 0m 5s".
@@ -265,12 +265,12 @@ func (c planCell) Lines(width int, st *Styles) []Line {
 	// Codex' scrollback (full) view; the "· N/M complete" count is only in
 	// its compact fullscreen view.
 	_ = done
-	out := []Line{L(S("• ", st.Plain), S("Updated Plan", st.Bold))}
+	out := []Line{L(Sp("• ", &st.Plain), Sp("Updated Plan", &st.Bold))}
 	first := true
 	pre := func() Line {
 		if first {
 			first = false
-			return L(S("  └ ", st.Dim))
+			return L(Sp("  └ ", &st.Dim))
 		}
 		return L(P("    "))
 	}
@@ -286,11 +286,11 @@ func (c planCell) Lines(width int, st *Styles) []Line {
 		s.Step = sanitize(s.Step)
 		switch s.Status {
 		case protocol.PlanCompleted:
-			box, body = S("✔ ", st.Green), S(s.Step, st.Dim.Strikethrough(true))
+			box, body = Sp("✔ ", &st.Green), S(s.Step, st.Dim.Strikethrough(true))
 		case protocol.PlanInProgress:
-			box, body = S("□ ", st.AccentB), S(s.Step, st.AccentB)
+			box, body = Sp("□ ", &st.AccentB), Sp(s.Step, &st.AccentB)
 		default:
-			box, body = S("□ ", st.Dim), S(s.Step, st.Dim)
+			box, body = Sp("□ ", &st.Dim), Sp(s.Step, &st.Dim)
 		}
 		p := pre()
 		out = append(out, Wrap(L(body), width, append(p, box), L(P("      ")))...)
@@ -328,35 +328,35 @@ func (c *toolCell) render(width int, st *Styles, mode outputMode) []Line {
 	if c.begin.Server != "" {
 		name = sanitizeLine(c.begin.Server) + "." + name
 	}
-	inv := L(S(name, st.Accent))
+	inv := L(Sp(name, &st.Accent))
 	if a := strings.TrimSpace(c.begin.Arguments); a != "" {
-		inv = append(inv, S("("+oneLine(a)+")", st.Dim))
+		inv = append(inv, Sp("("+oneLine(a)+")", &st.Dim))
 	}
 	interrupted := c.isError && c.result == "interrupted"
 	var bullet Span
 	title := "Called"
 	switch {
 	case !c.done:
-		bullet, title = S("•", st.Dim), "Calling"
+		bullet, title = Sp("•", &st.Dim), "Calling"
 		if blinkOff() {
-			bullet = S("◦", st.Dim)
+			bullet = Sp("◦", &st.Dim)
 		}
 	case c.isError:
-		bullet = S("•", st.RedB)
+		bullet = Sp("•", &st.RedB)
 		if interrupted {
 			title = "Interrupted"
 		}
 	default:
-		bullet = S("•", st.GreenB)
+		bullet = Sp("•", &st.GreenB)
 	}
-	head := L(bullet, P(" "), S(title, st.Bold), P(" "))
+	head := L(bullet, P(" "), Sp(title, &st.Bold), P(" "))
 	var out []Line
 	inline := inv.Width() <= width-head.Width()
 	if inline {
 		out = append(out, append(head, inv...))
 	} else {
 		out = append(out, head[:3])
-		out = append(out, Wrap(inv, max(1, width-4), L(S("  └ ", st.Dim)), L(P("    ")))...)
+		out = append(out, Wrap(inv, max(1, width-4), L(Sp("  └ ", &st.Dim)), L(P("    ")))...)
 	}
 	if !c.done {
 		return out
@@ -416,18 +416,12 @@ func outputLines(src outLines, width int, st *Styles, failed bool, mode outputMo
 		}
 		return sanitize(l), true
 	}
-	n := src.total
-	for n > 0 {
-		if l, ok := line(n - 1); !ok || strings.TrimSpace(l) != "" {
-			break
-		}
-		n--
-	}
+	n := shownOutput(src)
 	if n == 0 {
-		return []Line{L(S("  └ ", st.Dim), S("(no output)", st.Dim))}
+		return []Line{noOutput(st)}
 	}
+	wrap := func(l string) []Line { return wrapOutput(l, width, st) }
 	body := max(1, width-4)
-	wrap := func(l string) []Line { return Wrap(L(S(l, st.Dim)), body, nil, nil) }
 	var rows []Line
 	switch mode {
 	case outputPreview:
@@ -455,7 +449,7 @@ func outputLines(src outLines, width int, st *Styles, failed bool, mode outputMo
 			rows = append(rows, w...)
 		}
 		if omitted > 0 {
-			rows = append(rows, L(S(fmt.Sprintf("+%d %s%s", omitted, pluralWord(omitted, "line"), st.transcriptHint()), st.Dim)).Truncate(body))
+			rows = append(rows, L(Sp(fmt.Sprintf("+%d %s%s", omitted, pluralWord(omitted, "line"), st.transcriptHint()), &st.Dim)).Truncate(body))
 		}
 	case outputMiddle:
 		wrapAt := func(i int) ([]Line, bool) {
@@ -507,7 +501,7 @@ func outputLines(src outLines, width int, st *Styles, failed bool, mode outputMo
 		}
 		rows = headRows
 		gap := tail - head
-		rows = append(rows, L(S(fmt.Sprintf("… +%d %s%s", gap, pluralWord(gap, "line"), st.transcriptHint()), st.Dim)).Truncate(body))
+		rows = append(rows, L(Sp(fmt.Sprintf("… +%d %s%s", gap, pluralWord(gap, "line"), st.transcriptHint()), &st.Dim)).Truncate(body))
 		rows = append(rows, tailRows...)
 	default:
 		for i := 0; i < n; i++ {
@@ -525,13 +519,39 @@ func outputLines(src outLines, width int, st *Styles, failed bool, mode outputMo
 	}
 	out := make([]Line, 0, len(rows))
 	for i, r := range rows {
-		pre := L(P("    "))
-		if i == 0 {
-			pre = L(S("  └ ", st.Dim))
-		}
-		out = append(out, append(pre, r...))
+		out = append(out, outputRow(i == 0, r, st))
 	}
 	return out
+}
+
+// shownOutput is how many of the lines are shown: trailing blank ones are not.
+func shownOutput(src outLines) int {
+	n := src.total
+	for n > 0 {
+		if l, ok := src.at(n - 1); !ok || strings.TrimSpace(sanitize(l)) != "" {
+			break
+		}
+		n--
+	}
+	return n
+}
+
+func noOutput(st *Styles) Line { return L(Sp("  └ ", &st.Dim), Sp("(no output)", &st.Dim)) }
+
+// wrapOutput wraps one output line to the body width (without the elbow).
+func wrapOutput(l string, width int, st *Styles) []Line {
+	return Wrap(L(Sp(l, &st.Dim)), max(1, width-4), nil, nil)
+}
+
+// outputRow prefixes a wrapped output row: the first under the "└" elbow.
+func outputRow(first bool, r Line, st *Styles) Line {
+	out := make(Line, 0, len(r)+1)
+	if first {
+		out = append(out, Sp("  └ ", &st.Dim))
+	} else {
+		out = append(out, P("    "))
+	}
+	return append(out, r...)
 }
 
 func pluralWord(n int, w string) string {

@@ -48,15 +48,15 @@ func (v *selectionView) visible() []int {
 }
 
 func (v *selectionView) Lines(width, maxH int, st *Styles) []Line {
-	out := []Line{{}, L(P("  "), S(v.req.Title, st.Bold))}
+	out := []Line{{}, L(P("  "), Sp(v.req.Title, &st.Bold))}
 	if v.req.Subtitle != "" {
-		out = append(out, Wrap(L(S(v.req.Subtitle, st.Dim)), width, L(P("  ")), L(P("  ")))...)
+		out = append(out, Wrap(L(Sp(v.req.Subtitle, &st.Dim)), width, L(P("  ")), L(P("  ")))...)
 	}
 	if v.searchable() {
 		if v.query == "" {
-			out = append(out, L(P("  "), S("Type to search", st.Dim)))
+			out = append(out, L(P("  "), Sp("Type to search", &st.Dim)))
 		} else {
-			out = append(out, L(P("  "), S("Search: ", st.Dim), S(tailWidth(v.query, width-10), st.Accent)))
+			out = append(out, L(P("  "), Sp("Search: ", &st.Dim), Sp(tailWidth(v.query, width-10), &st.Accent)))
 		}
 	}
 	out = append(out, Line{})
@@ -89,12 +89,12 @@ func (v *selectionView) Lines(width, maxH int, st *Styles) []Line {
 		pad := strings.Repeat(" ", max(0, nameW-strw(name+cur(i)))+2)
 		var l Line
 		if k == v.selected {
-			l = L(S("› ", st.AccentB), S(label, st.AccentB))
+			l = L(Sp("› ", &st.AccentB), Sp(label, &st.AccentB))
 		} else {
-			l = L(P("  "), S(label, st.Plain))
+			l = L(P("  "), Sp(label, &st.Plain))
 		}
 		if isCur {
-			l = append(l, S(" (current)", st.Dim))
+			l = append(l, Sp(" (current)", &st.Dim))
 		}
 		if desc == "" {
 			out = append(out, l.Truncate(width))
@@ -103,14 +103,14 @@ func (v *selectionView) Lines(width, maxH int, st *Styles) []Line {
 		// Descriptions wrap under their column (Codex list selection).
 		descCol := l.Width() + len(pad)
 		if descCol+10 > width {
-			out = append(out, append(l, P(pad), S(desc, st.Dim)).Truncate(width))
+			out = append(out, append(l, P(pad), Sp(desc, &st.Dim)).Truncate(width))
 			continue
 		}
-		out = append(out, Wrap(L(S(desc, st.Dim)), width, append(l, P(pad)), L(P(strings.Repeat(" ", descCol))))...)
+		out = append(out, Wrap(L(Sp(desc, &st.Dim)), width, append(l, P(pad)), L(P(strings.Repeat(" ", descCol))))...)
 	}
-	hint := L(P("  "), S("Press ", st.Dim), S("enter", st.Bold), S(" to confirm or ", st.Dim), S("esc", st.Bold), S(" to go back", st.Dim))
+	hint := L(P("  "), Sp("Press ", &st.Dim), Sp("enter", &st.Bold), Sp(" to confirm or ", &st.Dim), Sp("esc", &st.Bold), Sp(" to go back", &st.Dim))
 	if v.searchable() {
-		hint = append(hint, S(" · type to search", st.Dim))
+		hint = append(hint, Sp(" · type to search", &st.Dim))
 	}
 	return append(out, Line{}, Line{}, hint.Truncate(width))
 }
@@ -189,7 +189,7 @@ func (m *model) handleSelectionKey(k tea.KeyPressMsg, key string) tea.Cmd {
 			return nil
 		}
 		m.submit(protocol.SelectionResponse{ID: v.req.ID, Index: idx, ThreadID: v.thread})
-		m.commit(textCell{bullet: S("•", m.st.Dim), body: L(S(v.req.Title+": ", m.st.Dim), S(v.req.Items[idx].Name, m.st.Plain))})
+		m.commit(textCell{bullet: Sp("•", &m.st.Dim), body: L(Sp(v.req.Title+": ", &m.st.Dim), Sp(v.req.Items[idx].Name, &m.st.Plain))})
 	case selCancel:
 		m.selections = m.selections[1:]
 		if v.local != nil {

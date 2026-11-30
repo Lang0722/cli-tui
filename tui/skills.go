@@ -408,7 +408,7 @@ func truncateName(s string, n int) string {
 // Lines renders "› Repo Scout  [Skill] Summarize the repo layout" rows and
 // the "enter insert · esc close" hint.
 func (p *skillPopup) Lines(width int, st *Styles) []Line {
-	hint := L(P("  "), S("enter", st.Bold), S(" insert · ", st.Dim), S("esc", st.Bold), S(" close", st.Dim))
+	hint := L(P("  "), Sp("enter", &st.Bold), Sp(" insert · ", &st.Dim), Sp("esc", &st.Bold), Sp(" close", &st.Dim))
 	if len(p.matches) == 0 {
 		return []Line{L(P("  "), S("no matches", st.Dim.Italic(true))), {}, hint}
 	}
@@ -430,12 +430,12 @@ func (p *skillPopup) Lines(width int, st *Styles) []Line {
 		var l Line
 		descStyle := st.Plain
 		if k == p.selected {
-			l = append(L(S("› ", st.AccentB)), highlightMatch(name, q, st.AccentB.Underline(true), st.AccentB)...)
+			l = append(L(Sp("› ", &st.AccentB)), highlightMatch(name, q, st.AccentB.Underline(true), st.AccentB)...)
 			descStyle = st.Accent
 		} else {
 			l = append(L(P("  ")), highlightMatch(name, q, st.Bold, st.Plain)...)
 		}
-		l = append(l, P(strings.Repeat(" ", nameW-strw(name)+2)), S("[Skill]", st.Dim))
+		l = append(l, P(strings.Repeat(" ", nameW-strw(name)+2)), Sp("[Skill]", &st.Dim))
 		if d := sanitizeLine(skillDescription(sk)); d != "" {
 			l = append(l, P(" "), S(d, descStyle))
 		}
@@ -562,13 +562,13 @@ func (v *skillsToggle) handleKey(k tea.KeyPressMsg, act string) (*toggleItem, bo
 }
 
 func (v *skillsToggle) Lines(width int, st *Styles) []Line {
-	out := []Line{{}, L(P("  "), S("Enable/Disable Skills", st.Bold))}
-	out = append(out, Wrap(L(S("Turn skills on or off. Your changes are saved automatically.", st.Dim)), width, L(P("  ")), L(P("  ")))...)
+	out := []Line{{}, L(P("  "), Sp("Enable/Disable Skills", &st.Bold))}
+	out = append(out, Wrap(L(Sp("Turn skills on or off. Your changes are saved automatically.", &st.Dim)), width, L(P("  ")), L(P("  ")))...)
 	out = append(out, Line{})
 	if v.query == "" {
-		out = append(out, L(P("  "), S("Type to search skills", st.Dim)))
+		out = append(out, L(P("  "), Sp("Type to search skills", &st.Dim)))
 	} else {
-		out = append(out, L(P("  "), S(tailWidth(v.query, width-2), st.Plain)))
+		out = append(out, L(P("  "), Sp(tailWidth(v.query, width-2), &st.Plain)))
 	}
 	out = append(out, Line{})
 	if len(v.visible) == 0 {
@@ -604,9 +604,9 @@ func (v *skillsToggle) Lines(width int, st *Styles) []Line {
 		for _, s := range name {
 			l = append(l, S(s.Text, nameSt))
 		}
-		l = append(l, P(strings.Repeat(" ", nameW-name.Width()+2)), S(it.desc, st.Dim))
+		l = append(l, P(strings.Repeat(" ", nameW-name.Width()+2)), Sp(it.desc, &st.Dim))
 		out = append(out, l.Truncate(width))
 	}
 	out = append(out, Line{}, Line{}, Line{})
-	return append(out, L(P("  "), S("space/enter toggle · esc close", st.Dim)).Truncate(width))
+	return append(out, L(P("  "), Sp("space/enter toggle · esc close", &st.Dim)).Truncate(width))
 }

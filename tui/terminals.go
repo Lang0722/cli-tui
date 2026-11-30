@@ -250,7 +250,7 @@ func (m *model) terminalsFooter(w int) []Line {
 	if s == "" || w < 4 {
 		return nil
 	}
-	return []Line{{}, L(S(takeWidth("  "+s, w), m.st.Dim))}
+	return []Line{{}, L(Sp(takeWidth("  "+s, w), &m.st.Dim))}
 }
 
 // --- terminal interactions -----------------------------------------------
@@ -321,12 +321,12 @@ func (interactionCell) detailOnly() bool { return true }
 func (c interactionCell) Lines(width int, st *Styles) []Line {
 	var head Line
 	if c.stdin == "" {
-		head = L(S("• Waited for background terminal", st.Bold))
+		head = L(Sp("• Waited for background terminal", &st.Bold))
 	} else {
-		head = L(S("↳ ", st.Dim), S("Interacted with background terminal", st.Bold))
+		head = L(Sp("↳ ", &st.Dim), Sp("Interacted with background terminal", &st.Bold))
 	}
 	if c.command != "" {
-		head = append(head, S(" · ", st.Dim), S(sanitizeLine(c.command), st.Dim))
+		head = append(head, Sp(" · ", &st.Dim), Sp(sanitizeLine(c.command), &st.Dim))
 	}
 	out := Wrap(head, width, nil, nil)
 	if c.stdin == "" {
@@ -335,7 +335,7 @@ func (c interactionCell) Lines(width int, st *Styles) []Line {
 	for i, l := range strings.Split(strings.TrimSuffix(c.stdin, "\n"), "\n") {
 		f := L(P("    "))
 		if i == 0 {
-			f = L(S("  └ ", st.Dim))
+			f = L(Sp("  └ ", &st.Dim))
 		}
 		out = append(out, Wrap(L(P(sanitizeLine(l))), width, f, L(P("    ")))...)
 	}
@@ -366,23 +366,23 @@ func (c psCell) Lines(width int, st *Styles) []Line {
 	if width <= 0 {
 		return nil
 	}
-	out := []Line{L(S("/ps", st.Magenta)).Truncate(width), L(S("Background terminals", st.Bold)).Truncate(width), {}}
+	out := []Line{L(Sp("/ps", &st.Magenta)).Truncate(width), L(Sp("Background terminals", &st.Bold)).Truncate(width), {}}
 	if len(c.procs) == 0 {
-		return append(out, L(S("  • No background terminals running.", st.Italic)).Truncate(width))
+		return append(out, L(Sp("  • No background terminals running.", &st.Italic)).Truncate(width))
 	}
 	const prefix, suffix = "  • ", " [...]"
 	fit := func(pre string, text string, cut bool, style lipgloss.Style) Line {
 		budget := width - strw(pre)
 		if budget <= 0 {
-			return L(S(pre, st.Dim)).Truncate(width)
+			return L(Sp(pre, &st.Dim)).Truncate(width)
 		}
 		if !cut && strw(text) > budget {
 			cut = true
 		}
 		if cut && budget > strw(suffix) {
-			return L(S(pre, st.Dim), S(takeWidth(text, budget-strw(suffix)), style), S(suffix, st.Dim))
+			return L(Sp(pre, &st.Dim), S(takeWidth(text, budget-strw(suffix)), style), Sp(suffix, &st.Dim))
 		}
-		return L(S(pre, st.Dim), S(takeWidth(text, budget), style))
+		return L(Sp(pre, &st.Dim), S(takeWidth(text, budget), style))
 	}
 	shown := 0
 	for _, p := range c.procs {
@@ -401,7 +401,7 @@ func (c psCell) Lines(width int, st *Styles) []Line {
 		shown++
 	}
 	if rest := len(c.procs) - shown; rest > 0 {
-		out = append(out, L(S(prefix, st.Dim), S(takeWidth(fmt.Sprintf("... and %d more running", rest), max(0, width-strw(prefix))), st.Dim)))
+		out = append(out, L(Sp(prefix, &st.Dim), Sp(takeWidth(fmt.Sprintf("... and %d more running", rest), max(0, width-strw(prefix))), &st.Dim)))
 	}
 	return out
 }

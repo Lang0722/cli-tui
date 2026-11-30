@@ -426,14 +426,14 @@ func renderBlocks(lines []string, st *Styles, width int, sp *mdSplit) []mdLine {
 				out = append(out, mdLine{Line: inline(t, hs, st)})
 			}
 		case reRule.MatchString(raw) && ind > 0 && itemFor(ind) >= 0 && sawBlank:
-			inItem(itemFor(ind), []mdLine{{Line: L(S("———", st.Dim))}})
+			inItem(itemFor(ind), []mdLine{{Line: L(Sp("———", &st.Dim))}})
 		case reHeading.MatchString(trimmed) && ind > 0 && itemFor(ind) >= 0:
 			level, text := parseHeading(trimmed)
 			inItem(itemFor(ind), []mdLine{{Line: inline(text, headingStyle(level, st), st)}})
 		case reRule.MatchString(raw): // "* * *" is a rule, not a list item
 			independent()
 			start("rule")
-			out = append(out, mdLine{Line: L(S("———", st.Dim))})
+			out = append(out, mdLine{Line: L(Sp("———", &st.Dim))})
 		case reHeading.MatchString(trimmed):
 			independent()
 			start("heading")
@@ -593,7 +593,7 @@ func renderBlocks(lines []string, st *Styles, width int, sp *mdSplit) []mdLine {
 						out = append(out, mdLine{Keep: true}) // a blank line of source
 						continue
 					}
-					out = append(out, mdLine{Line: L(P(lead), S(r, st.Plain)), Hang: hang, Fixed: spatial})
+					out = append(out, mdLine{Line: L(P(lead), Sp(r, &st.Plain)), Hang: hang, Fixed: spatial})
 				}
 				continue
 			}
@@ -810,7 +810,7 @@ func renderTable(rows [][]string, aligns []byte, width int, st *Styles) []mdLine
 		for _, w := range ws {
 			parts = append(parts, strings.Repeat(ch, w+pad))
 		}
-		out = append(out, mdLine{Line: L(S(strings.Join(parts, strings.Repeat(" ", gap)), st.Dim)), Fixed: true})
+		out = append(out, mdLine{Line: L(Sp(strings.Join(parts, strings.Repeat(" ", gap)), &st.Dim)), Fixed: true})
 	}
 	emitRow(rows[0], true)
 	rule("━")
@@ -840,7 +840,7 @@ func renderRecords(rows [][]string, ncol, width int, st *Styles) []mdLine {
 	if len(rows) == 1 {
 		// header-only table: list the column names
 		for _, key := range keys {
-			for _, row := range Wrap(L(S(key, st.AccentB)), width, L(P(" ")), L(P(" "))) {
+			for _, row := range Wrap(L(Sp(key, &st.AccentB)), width, L(P(" ")), L(P(" "))) {
 				out = append(out, mdLine{Line: row, Fixed: true})
 			}
 		}
@@ -848,7 +848,7 @@ func renderRecords(rows [][]string, ncol, width int, st *Styles) []mdLine {
 	}
 	for i, r := range rows[1:] {
 		if i > 0 {
-			out = append(out, mdLine{Line: L(S(strings.Repeat("─", max(1, width)), st.Dim)), Fixed: true})
+			out = append(out, mdLine{Line: L(Sp(strings.Repeat("─", max(1, width)), &st.Dim)), Fixed: true})
 		}
 		for c := 0; c < ncol; c++ {
 			key := ""
@@ -861,7 +861,7 @@ func renderRecords(rows [][]string, ncol, width int, st *Styles) []mdLine {
 			}
 			if stacked || strw(key) > keyW {
 				// the value under its key, which is never cut short
-				for _, row := range Wrap(L(S(key, st.AccentB)), width, L(P(" ")), L(P(" "))) {
+				for _, row := range Wrap(L(Sp(key, &st.AccentB)), width, L(P(" ")), L(P(" "))) {
 					out = append(out, mdLine{Line: row, Fixed: true})
 				}
 				for _, row := range Wrap(val, width, L(P("  ")), L(P("  "))) {
@@ -869,7 +869,7 @@ func renderRecords(rows [][]string, ncol, width int, st *Styles) []mdLine {
 				}
 				continue
 			}
-			k := L(P(" "), S(key+strings.Repeat(" ", max(0, keyW-strw(key))+2), st.AccentB))
+			k := L(P(" "), Sp(key+strings.Repeat(" ", max(0, keyW-strw(key))+2), &st.AccentB))
 			for _, row := range Wrap(val, width, k, L(P(strings.Repeat(" ", keyW+3)))) {
 				out = append(out, mdLine{Line: row, Fixed: true})
 			}

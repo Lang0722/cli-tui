@@ -104,7 +104,7 @@ func (m *model) forkSession(name string) tea.Cmd {
 		m.commit(errorCell(m.st, "'/fork' is disabled while a task is in progress."))
 		return nil
 	}
-	m.commit(rawCell([]Line{L(S("/fork", m.st.Magenta))}))
+	m.commit(rawCell([]Line{L(Sp("/fork", &m.st.Magenta))}))
 	if !m.sessionReady || !m.hasUserTurn() {
 		m.commit(errorCell(m.st, "A thread must contain at least one turn before it can be forked."))
 		return nil
@@ -170,19 +170,19 @@ func (m *model) lineageDone() {
 
 // forkedFromCell is "• Thread forked from <title> (<id>)".
 func forkedFromCell(st *Styles, id, title string) Cell {
-	l := L(S("• ", st.Dim), P("Thread forked from "))
+	l := L(Sp("• ", &st.Dim), P("Thread forked from "))
 	id, title = sanitizeLine(id), sanitizeLine(title)
 	if strings.TrimSpace(title) != "" {
-		l = append(l, S(title, st.Accent), P(" ("), S(id, st.Accent), P(")"))
+		l = append(l, Sp(title, &st.Accent), P(" ("), Sp(id, &st.Accent), P(")"))
 	} else {
-		l = append(l, S(id, st.Accent))
+		l = append(l, Sp(id, &st.Accent))
 	}
 	return rawCell([]Line{l})
 }
 
 // lineagePendingLines replace the composer while a fork is created.
 func (m *model) lineagePendingLines() []Line {
-	return []Line{{}, L(P("  "), S("Forking conversation…", m.st.Dim))}
+	return []Line{{}, L(P("  "), Sp("Forking conversation…", &m.st.Dim))}
 }
 
 func (m *model) forking() bool { return m.lineage != nil && m.lineage.kind == lineageFork }

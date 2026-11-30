@@ -106,16 +106,16 @@ func (p *resumePicker) handleKey(k tea.KeyPressMsg, page int, act string) (picke
 }
 
 func (p *resumePicker) Lines(width, maxHeight int, cwd string, st *Styles) []Line {
-	out := []Line{{}, L(P("  "), S("Resume a previous session", st.Bold))}
+	out := []Line{{}, L(P("  "), Sp("Resume a previous session", &st.Bold))}
 	if p.query != "" {
-		out = append(out, L(P("  "), S("Search: ", st.Dim), S(tailWidth(p.query, width-10), st.Accent)))
+		out = append(out, L(P("  "), Sp("Search: ", &st.Dim), Sp(tailWidth(p.query, width-10), &st.Accent)))
 	} else {
-		out = append(out, L(P("  "), S("Type to search", st.Dim)))
+		out = append(out, L(P("  "), Sp("Type to search", &st.Dim)))
 	}
 	out = append(out, Line{})
 
 	const updW, msgW = 14, 6
-	out = append(out, L(P("    "), S(fmt.Sprintf("%-*s%*s  ", updW, "Updated", msgW-2, "Msgs"), st.Dim), S("Conversation", st.Dim)))
+	out = append(out, L(P("    "), Sp(fmt.Sprintf("%-*s%*s  ", updW, "Updated", msgW-2, "Msgs"), &st.Dim), Sp("Conversation", &st.Dim)))
 	rows := max(3, maxHeight-len(out)-3)
 	if len(p.matches) == 0 {
 		out = append(out, L(P("    "), S("no sessions match", st.Dim.Italic(true))))
@@ -130,24 +130,24 @@ func (p *resumePicker) Lines(width, maxHeight int, cwd string, st *Styles) []Lin
 		cols := fmt.Sprintf("%-*s%*d  ", updW, relTime(s.UpdatedAt), msgW-2, s.Messages)
 		var l Line
 		if i == p.selected {
-			l = L(S("  › ", st.AccentB), S(cols, st.Accent), S(title, st.AccentB))
+			l = L(Sp("  › ", &st.AccentB), Sp(cols, &st.Accent), Sp(title, &st.AccentB))
 		} else {
-			l = L(P("    "), S(cols, st.Dim), S(title, st.Plain))
+			l = L(P("    "), Sp(cols, &st.Dim), Sp(title, &st.Plain))
 		}
 		if s.Cwd != "" && s.Cwd != cwd {
-			l = append(l, S("  "+tildePath(s.Cwd), st.Dim))
+			l = append(l, Sp("  "+tildePath(s.Cwd), &st.Dim))
 		}
 		out = append(out, l.Truncate(width))
 	}
 	if extra := len(p.matches) - rows; extra > 0 {
-		out = append(out, L(P("    "), S(fmt.Sprintf("%d of %d shown", rows, len(p.matches)), st.Dim)))
+		out = append(out, L(P("    "), Sp(fmt.Sprintf("%d of %d shown", rows, len(p.matches)), &st.Dim)))
 	}
 	esc := " start new"
 	if !p.startup {
 		esc = " cancel"
 	}
-	out = append(out, Line{}, L(P("  "), S("↑/↓", st.Bold), S(" select · ", st.Dim), S("enter", st.Bold), S(" resume · ", st.Dim),
-		S("esc", st.Bold), S(esc, st.Dim)).Truncate(width))
+	out = append(out, Line{}, L(P("  "), Sp("↑/↓", &st.Bold), Sp(" select · ", &st.Dim), Sp("enter", &st.Bold), Sp(" resume · ", &st.Dim),
+		Sp("esc", &st.Bold), Sp(esc, &st.Dim)).Truncate(width))
 	return out
 }
 
@@ -330,8 +330,8 @@ func (m *model) onSessionConfigured(e protocol.SessionConfigured) tea.Cmd {
 	if m.lineage != nil {
 		return cmd // lineageDone says what changed instead
 	}
-	m.commit(textCell{bullet: S("↻", m.st.Accent), body: L(S("Resumed session ", m.st.Dim), S(sanitizeLine(e.SessionID), m.st.Plain),
-		S(fmt.Sprintf(" · %s · continue below", plural(len(e.InitialMessages), "event")), m.st.Dim))})
+	m.commit(textCell{bullet: Sp("↻", &m.st.Accent), body: L(Sp("Resumed session ", &m.st.Dim), Sp(sanitizeLine(e.SessionID), &m.st.Plain),
+		Sp(fmt.Sprintf(" · %s · continue below", plural(len(e.InitialMessages), "event")), &m.st.Dim))})
 	return cmd
 }
 

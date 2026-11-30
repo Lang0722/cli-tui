@@ -507,16 +507,16 @@ func (c *composer) layout(w int) (rows []row, crow, ccol int) {
 func (c *composer) Render(width int, st *Styles, placeholder string, focused bool) ([]Line, int, int) {
 	inner := max(width-3, 1)
 	band := st.UserBg
-	prompt := S("›", st.Bold)
+	prompt := Sp("›", &st.Bold)
 	if !focused {
-		prompt = S("›", st.Dim)
+		prompt = Sp("›", &st.Dim)
 	}
 	if c.shell {
-		prompt = S("!", st.AccentB)
+		prompt = Sp("!", &st.AccentB)
 		placeholder = "Run a shell command"
 	}
 	if c.Empty() {
-		l := L(prompt, P(" "), S(placeholder, st.Dim)).Truncate(width)
+		l := L(prompt, P(" "), Sp(placeholder, &st.Dim)).Truncate(width)
 		return []Line{l.Fill(width, band)}, 0, 2
 	}
 	rows, crow, ccol := c.layout(inner)
@@ -546,7 +546,7 @@ func (c *composer) styled(text string, st *Styles) Line {
 			break
 		}
 		out = append(out, c.styleWords(text[:best], st)...)
-		out = append(out, S(text[best:best+bestLen], st.Accent))
+		out = append(out, Sp(text[best:best+bestLen], &st.Accent))
 		text = text[best+bestLen:]
 	}
 	return append(out, c.styleWords(text, st)...)
@@ -557,7 +557,7 @@ func (c *composer) styleWords(text string, st *Styles) Line {
 	for _, w := range strings.SplitAfter(text, " ") {
 		t := strings.TrimSpace(w)
 		if strings.HasPrefix(t, "@") && len(t) > 1 || strings.HasPrefix(t, "$") && c.skillNames[strings.TrimRight(t[1:], ":")] {
-			out = append(out, S(w, st.Accent))
+			out = append(out, Sp(w, &st.Accent))
 		} else {
 			out = append(out, P(w))
 		}

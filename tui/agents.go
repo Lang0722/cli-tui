@@ -388,14 +388,14 @@ func (m *model) agentSpans(id string) Line {
 	var l Line
 	switch nick := strings.TrimSpace(t.nick); {
 	case nick != "":
-		l = L(S(sanitizeLine(nick), st.AccentB))
+		l = L(Sp(sanitizeLine(nick), &st.AccentB))
 	case id != "":
-		l = L(S(sanitizeLine(id), st.Accent))
+		l = L(Sp(sanitizeLine(id), &st.Accent))
 	default:
-		l = L(S("agent", st.Accent))
+		l = L(Sp("agent", &st.Accent))
 	}
 	if role := strings.TrimSpace(t.role); role != "" {
-		l = append(l, S(" ", st.Dim), S("["+sanitizeLine(role)+"]", st.Plain))
+		l = append(l, Sp(" ", &st.Dim), Sp("["+sanitizeLine(role)+"]", &st.Plain))
 	}
 	return l
 }
@@ -409,11 +409,11 @@ type collabCell struct {
 }
 
 func (c collabCell) Lines(width int, st *Styles) []Line {
-	out := Wrap(c.title, width, L(S("• ", st.Dim)), L(P("  ")))
+	out := Wrap(c.title, width, L(Sp("• ", &st.Dim)), L(P("  ")))
 	for i, d := range c.details {
 		first := L(P("    "))
 		if i == 0 {
-			first = L(S("  └ ", st.Dim))
+			first = L(Sp("  └ ", &st.Dim))
 		}
 		out = append(out, Wrap(d, width, first, L(P("    ")))...)
 	}
@@ -422,16 +422,16 @@ func (c collabCell) Lines(width int, st *Styles) []Line {
 
 func (m *model) collabTitle(prefix string, id string, spawn *[2]string) Line {
 	st := m.st
-	l := append(L(S(prefix+" ", st.Bold)), m.agentSpans(id)...)
+	l := append(L(Sp(prefix+" ", &st.Bold)), m.agentSpans(id)...)
 	if spawn != nil {
 		model, effort := strings.TrimSpace(spawn[0]), strings.TrimSpace(spawn[1])
 		switch {
 		case model != "" && effort != "":
-			l = append(l, S(" ", st.Dim), S("("+sanitizeLine(model)+" "+sanitizeLine(effort)+")", st.Magenta))
+			l = append(l, Sp(" ", &st.Dim), Sp("("+sanitizeLine(model)+" "+sanitizeLine(effort)+")", &st.Magenta))
 		case model != "":
-			l = append(l, S(" ", st.Dim), S("("+sanitizeLine(model)+")", st.Magenta))
+			l = append(l, Sp(" ", &st.Dim), Sp("("+sanitizeLine(model)+")", &st.Magenta))
 		case effort != "":
-			l = append(l, S(" ", st.Dim), S("("+sanitizeLine(effort)+")", st.Magenta))
+			l = append(l, Sp(" ", &st.Dim), Sp("("+sanitizeLine(effort)+")", &st.Magenta))
 		}
 	}
 	return l
@@ -442,7 +442,7 @@ func (m *model) promptDetail(prompt string) []Line {
 	if p == "" {
 		return nil
 	}
-	return []Line{L(S(truncGraphemes(p, 160), m.st.Plain))}
+	return []Line{L(Sp(truncGraphemes(p, 160), &m.st.Plain))}
 }
 
 func (m *model) statusSpans(s protocol.AgentState) Line {
@@ -452,15 +452,15 @@ func (m *model) statusSpans(s protocol.AgentState) Line {
 	}
 	switch s.Status {
 	case protocol.AgentPendingInit:
-		return L(S("Pending init", st.Accent))
+		return L(Sp("Pending init", &st.Accent))
 	case protocol.AgentRunning:
-		return L(S("Running", st.AccentB))
+		return L(Sp("Running", &st.AccentB))
 	case protocol.AgentInterrupted:
-		return L(S("Interrupted", st.Yellow))
+		return L(Sp("Interrupted", &st.Yellow))
 	case protocol.AgentCompleted:
-		l := L(S("Completed", st.Green))
+		l := L(Sp("Completed", &st.Green))
 		if p := preview(s.Message, 240); p != "" {
-			l = append(l, S(" - ", st.Dim), S(p, st.Plain))
+			l = append(l, Sp(" - ", &st.Dim), Sp(p, &st.Plain))
 		}
 		return l
 	case protocol.AgentErrored:
@@ -470,17 +470,17 @@ func (m *model) statusSpans(s protocol.AgentState) Line {
 		}
 		return m.errorSpans(msg)
 	case protocol.AgentShutdown:
-		return L(S("Shutdown", st.Plain))
+		return L(Sp("Shutdown", &st.Plain))
 	case protocol.AgentNotFound:
-		return L(S("Not found", st.Red))
+		return L(Sp("Not found", &st.Red))
 	}
-	return L(S(sanitizeLine(string(s.Status)), st.Plain))
+	return L(Sp(sanitizeLine(string(s.Status)), &st.Plain))
 }
 
 func (m *model) errorSpans(msg string) Line {
-	l := L(S("Error", m.st.Red))
+	l := L(Sp("Error", &m.st.Red))
 	if p := truncGraphemes(strings.Join(strings.Fields(sanitize(msg)), " "), 160); p != "" {
-		l = append(l, S(" - ", m.st.Dim), S(p, m.st.Plain))
+		l = append(l, Sp(" - ", &m.st.Dim), Sp(p, &m.st.Plain))
 	}
 	return l
 }
@@ -508,7 +508,7 @@ func (m *model) collabRow(e protocol.CollabToolCall) Cell {
 		}
 		delete(m.agents.spawnReq, e.CallID)
 		if first == "" {
-			return collabCell{title: L(S("Agent spawn failed", st.Bold)), details: m.promptDetail(e.Prompt)}
+			return collabCell{title: L(Sp("Agent spawn failed", &st.Bold)), details: m.promptDetail(e.Prompt)}
 		}
 		return collabCell{title: m.collabTitle("Spawned", first, spawn), details: m.promptDetail(e.Prompt)}
 	case protocol.CollabSendInput:
@@ -531,7 +531,7 @@ func (m *model) collabRow(e protocol.CollabToolCall) Cell {
 		}
 		title := m.collabTitle("Resumed", first, nil)
 		if e.Status == protocol.CollabFailed {
-			title = L(S("Failed to resume agent", st.Bold))
+			title = L(Sp("Failed to resume agent", &st.Bold))
 		}
 		return collabCell{title: title, details: []Line{detail}}
 	case protocol.CollabWait:
@@ -544,17 +544,17 @@ func (m *model) collabRow(e protocol.CollabToolCall) Cell {
 			}
 			switch len(ids) {
 			case 0:
-				return collabCell{title: L(S("Waiting for agents", st.Bold))}
+				return collabCell{title: L(Sp("Waiting for agents", &st.Bold))}
 			case 1:
 				return collabCell{title: m.collabTitle("Waiting for", ids[0], nil)}
 			}
-			c := collabCell{title: L(S(fmt.Sprintf("Waiting for %d agents", len(ids)), st.Bold))}
+			c := collabCell{title: L(Sp(fmt.Sprintf("Waiting for %d agents", len(ids)), &st.Bold))}
 			for _, id := range ids {
 				c.details = append(c.details, m.agentSpans(id))
 			}
 			return c
 		}
-		return collabCell{title: L(S("Finished waiting", st.Bold)), details: m.waitLines(e)}
+		return collabCell{title: L(Sp("Finished waiting", &st.Bold)), details: m.waitLines(e)}
 	case protocol.CollabCloseAgent:
 		if inProgress || first == "" {
 			return nil
@@ -601,11 +601,11 @@ func (m *model) waitLines(e protocol.CollabToolCall) []Line {
 	sort.Strings(extra)
 	ids = append(ids, extra...)
 	if len(ids) == 0 {
-		return []Line{L(S("No agents completed yet", m.st.Plain))}
+		return []Line{L(Sp("No agents completed yet", &m.st.Plain))}
 	}
 	var out []Line
 	for _, id := range ids {
-		l := append(m.agentSpans(id), S(": ", m.st.Dim))
+		l := append(m.agentSpans(id), Sp(": ", &m.st.Dim))
 		out = append(out, append(l, m.statusSpans(e.AgentsStates[id])...))
 	}
 	return out
@@ -619,7 +619,7 @@ func (m *model) activityRow(e protocol.SubAgentActivity) Cell {
 	if prefix == "" {
 		return nil
 	}
-	return collabCell{title: L(S(prefix+" ", st.Bold), S("`"+sanitizeLine(e.Path)+"`", st.Accent))}
+	return collabCell{title: L(Sp(prefix+" ", &st.Bold), Sp("`"+sanitizeLine(e.Path)+"`", &st.Accent))}
 }
 
 // --- /subagents --------------------------------------------------------------
@@ -693,7 +693,7 @@ func (m *model) statusFeed() Cell {
 		if len(lines) > 0 {
 			lines = append(lines, Line{})
 		}
-		lines = append(lines, L(S("  • ", st.Dim), S("`"+sanitizeLine(t.path)+"`", st.Accent)))
+		lines = append(lines, L(Sp("  • ", &st.Dim), Sp("`"+sanitizeLine(t.path)+"`", &st.Accent)))
 		acts := t.activity
 		if len(acts) > 3 {
 			acts = acts[len(acts)-3:]
@@ -702,14 +702,14 @@ func (m *model) statusFeed() Cell {
 			lines = append(lines, L(P("    "), S("No recent activity yet.", st.Dim.Italic(true))))
 		}
 		for _, a := range acts {
-			lines = append(lines, L(P("    "), S(a, st.Dim)))
+			lines = append(lines, L(P("    "), Sp(a, &st.Dim)))
 		}
 	}
 	if !any {
 		return nil
 	}
 	if len(lines) == 0 {
-		lines = []Line{L(P("  "), S("• No sub-agents running.", st.Italic))}
+		lines = []Line{L(P("  "), Sp("• No sub-agents running.", &st.Italic))}
 	}
 	return feedCell{lines: lines}
 }
@@ -717,7 +717,7 @@ func (m *model) statusFeed() Cell {
 type feedCell struct{ lines []Line }
 
 func (c feedCell) Lines(width int, st *Styles) []Line {
-	out := []Line{L(S("/subagents", st.Magenta)), L(S("Sub-agents running", st.Bold)), {}}
+	out := []Line{L(Sp("/subagents", &st.Magenta)), L(Sp("Sub-agents running", &st.Bold)), {}}
 	for _, l := range c.lines {
 		out = append(out, Wrap(l, width, nil, L(P("    ")))...)
 	}
@@ -727,8 +727,8 @@ func (c feedCell) Lines(width int, st *Styles) []Line {
 func (m *model) agentPickerLines(w int) []Line {
 	st, p := m.st, m.agents.picker
 	prev, next := "⌥←", "⌥→"
-	out := []Line{{}, L(P("  "), S("Subagents", st.Bold)),
-		L(P("  "), S("Select an agent to watch. "+prev+" previous, "+next+" next.", st.Dim)), {}, {}}
+	out := []Line{{}, L(P("  "), Sp("Subagents", &st.Bold)),
+		L(P("  "), Sp("Select an agent to watch. "+prev+" previous, "+next+" next.", &st.Dim)), {}, {}}
 	type row struct {
 		name, id string
 		closed   bool
@@ -757,17 +757,17 @@ func (m *model) agentPickerLines(w int) []Line {
 		if i == p.selected {
 			cursor, nameSt = "› ", st.Accent
 		}
-		dot := S("•", st.Green)
+		dot := Sp("•", &st.Green)
 		if r.closed {
-			dot = S("•", st.Plain)
+			dot = Sp("•", &st.Plain)
 		}
 		l := L(S(cursor+num, nameSt), dot, P(" "), S(sanitizeLine(r.name), nameSt))
 		if r.id != "" {
-			l = append(l, P(strings.Repeat(" ", nameW-strw(r.name)+2)), S(sanitizeLine(r.id), st.Dim))
+			l = append(l, P(strings.Repeat(" ", nameW-strw(r.name)+2)), Sp(sanitizeLine(r.id), &st.Dim))
 		}
 		out = append(out, l.Truncate(w))
 	}
-	return append(out, Line{}, L(P("  "), S("enter select · esc back", st.Dim)))
+	return append(out, Line{}, L(P("  "), Sp("enter select · esc back", &st.Dim)))
 }
 
 func (m *model) handleAgentPickerKey(k tea.KeyPressMsg, act string) tea.Cmd {

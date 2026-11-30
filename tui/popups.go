@@ -121,10 +121,10 @@ func (p *slashPopup) Lines(width int, st *Styles) []Line {
 		var l Line
 		descStyle := st.Dim
 		if i == p.selected {
-			l = append(L(S("› ", st.AccentB), S("/", st.AccentB)), highlightMatch(c.Name, p.query, st.AccentB.Underline(true), st.AccentB)...)
+			l = append(L(Sp("› ", &st.AccentB), Sp("/", &st.AccentB)), highlightMatch(c.Name, p.query, st.AccentB.Underline(true), st.AccentB)...)
 			descStyle = st.Accent
 		} else {
-			l = append(L(P("  "), S("/", st.Plain)), highlightMatch(c.Name, p.query, st.Bold, st.Plain)...)
+			l = append(L(P("  "), Sp("/", &st.Plain)), highlightMatch(c.Name, p.query, st.Bold, st.Plain)...)
 		}
 		// Codex wraps long descriptions under the description column.
 		l = append(l, P(pad))
@@ -295,7 +295,7 @@ func (p *filePopup) Lines(width int, st *Styles, loading bool) []Line {
 		m := middleTruncate(sanitizeLine(p.matches[i]), width-2)
 		var l Line
 		if i == p.selected {
-			l = append(L(S("› ", st.AccentB)), highlightMatch(m, p.query, st.AccentB, st.Accent)...)
+			l = append(L(Sp("› ", &st.AccentB)), highlightMatch(m, p.query, st.AccentB, st.Accent)...)
 		} else {
 			l = append(L(P("  ")), highlightMatch(m, p.query, st.Bold, st.Plain)...)
 		}

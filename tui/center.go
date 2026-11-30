@@ -424,13 +424,13 @@ func (c *agentCenter) Lines(width, height int, keys *keymap, st *Styles) []Line 
 		headerH = 3
 	}
 	if headerH > 0 {
-		put(0, L(S("Agent command center", st.Bold), S("  Group: "+groupingLabels[c.grouping]+"  g", st.Dim)))
+		put(0, L(Sp("Agent command center", &st.Bold), Sp("  Group: "+groupingLabels[c.grouping]+"  g", &st.Dim)))
 		put(1, c.tabsLine(inner, st))
-		put(2, L(S(strings.Repeat("─", inner), st.Dim)))
+		put(2, L(Sp(strings.Repeat("─", inner), &st.Dim)))
 	}
 	if footerH > 0 {
 		if c.notice != "" && !c.help {
-			put(height-1, L(S(c.notice, st.Dim)))
+			put(height-1, L(Sp(c.notice, &st.Dim)))
 		} else {
 			put(height-1, c.footerHints(keys, st))
 		}
@@ -442,7 +442,7 @@ func (c *agentCenter) Lines(width, height int, keys *keymap, st *Styles) []Line 
 	if c.help {
 		lines := c.helpLines(inner, keys, st)
 		if len(lines) > bodyH {
-			lines = append(lines[:max(0, bodyH-1)], L(S("… resize to see all", st.Dim)))
+			lines = append(lines[:max(0, bodyH-1)], L(Sp("… resize to see all", &st.Dim)))
 		}
 		for y, l := range lines {
 			put(headerH+y, l)
@@ -465,7 +465,7 @@ func (c *agentCenter) Lines(width, height int, keys *keymap, st *Styles) []Line 
 			l = list[y]
 		}
 		if detailsW > 0 {
-			l = append(l.Truncate(listW), P(strings.Repeat(" ", max(0, listW-l.Width())+1)), S("│", st.Dim), P(" "))
+			l = append(l.Truncate(listW), P(strings.Repeat(" ", max(0, listW-l.Width())+1)), Sp("│", &st.Dim), P(" "))
 			if y < len(details) {
 				l = append(l, details[y].Truncate(detailsW)...)
 			}
@@ -503,7 +503,7 @@ func (c *agentCenter) tabsLine(width int, st *Styles) Line {
 		}
 		labels[f] = fmt.Sprintf("%s %d", centerFilters[f].label, n)
 	}
-	hint := L(S("tab/⇧tab", st.Bold), S(" filter", st.Dim))
+	hint := L(Sp("tab/⇧tab", &st.Bold), Sp(" filter", &st.Dim))
 	tabsW := width
 	if width >= 80 {
 		tabsW = width - hint.Width() - 2
@@ -545,7 +545,7 @@ func tabBar(labels []string, active, width int, on lipgloss.Style, st *Styles) L
 	}
 	var l Line
 	if a > 0 && width >= 5 {
-		l = append(l, S("‹", st.Dim), P(" "))
+		l = append(l, Sp("‹", &st.Dim), P(" "))
 	}
 	for i := a; i < b; i++ {
 		if i > a {
@@ -558,7 +558,7 @@ func tabBar(labels []string, active, width int, on lipgloss.Style, st *Styles) L
 		l = append(l, S(" "+labels[i]+" ", style))
 	}
 	if b < len(labels) && width >= 7 {
-		l = append(l, P(strings.Repeat(" ", max(1, width-l.Width()-1))), S("›", st.Dim))
+		l = append(l, P(strings.Repeat(" ", max(1, width-l.Width()-1))), Sp("›", &st.Dim))
 	}
 	return l.Truncate(width)
 }
@@ -570,9 +570,9 @@ func (c *agentCenter) footerHints(keys *keymap, st *Styles) Line {
 			return
 		}
 		if len(l) > 0 {
-			l = append(l, S("  ", st.Dim))
+			l = append(l, Sp("  ", &st.Dim))
 		}
-		l = append(l, S(k, st.Bold), S(" "+label, st.Dim))
+		l = append(l, Sp(k, &st.Bold), Sp(" "+label, &st.Dim))
 	}
 	if c.help {
 		add(keys.primary("list.cancel"), "back")
@@ -603,7 +603,7 @@ func (c *agentCenter) helpLines(width int, keys *keymap, st *Styles) []Line {
 		{"Tasks", [][2]string{{"n", "New"}, {"x", "Stop"}}},
 		{"View", [][2]string{{"tab/⇧tab", "Filter"}, {"g", "Group"}}},
 	}
-	out := []Line{L(S("Task shortcuts", st.Bold)), {}}
+	out := []Line{L(Sp("Task shortcuts", &st.Bold)), {}}
 	return append(out, shortcutColumns(groups, width, "", st)...)
 }
 
@@ -651,7 +651,7 @@ func (c *agentCenter) listLines(width, height int, st *Styles) []Line {
 		case len(c.rows) > 0:
 			msg = "No matching tasks"
 		}
-		out[0] = L(S(msg, st.Dim))
+		out[0] = L(Sp(msg, &st.Dim))
 		return out
 	}
 	ents := c.entries(idx)
@@ -667,12 +667,12 @@ func (c *agentCenter) listLines(width, height int, st *Styles) []Line {
 	}
 	tx, tw, sx, sw, ux, uw := centerColumns(width)
 	if pad > 0 {
-		h := place(L(), tx, L(S("Tasks", st.Dim)))
+		h := place(L(), tx, L(Sp("Tasks", &st.Dim)))
 		if sw > 0 {
-			h = place(h, sx, L(S("Status", st.Dim)))
+			h = place(h, sx, L(Sp("Status", &st.Dim)))
 		}
 		if uw > 0 {
-			h = place(h, ux+uw-len("Updated"), L(S("Updated", st.Dim)))
+			h = place(h, ux+uw-len("Updated"), L(Sp("Updated", &st.Dim)))
 		}
 		out[0] = h
 	}
@@ -731,7 +731,7 @@ func (c *agentCenter) listLines(width, height int, st *Styles) []Line {
 			if c.grouping == groupByProject || c.grouping == groupByDirectory {
 				head = middleTruncate(head, min(64, max(1, width-strw(n)-2)))
 			}
-			out[y] = L(S(head+"  "+n, st.Dim)).Truncate(width)
+			out[y] = L(Sp(head+"  "+n, &st.Dim)).Truncate(width)
 			continue
 		}
 		r := c.rows[e.row]
@@ -774,10 +774,10 @@ func (c *agentCenter) listLines(width, height int, st *Styles) []Line {
 		out[y] = l
 	}
 	if pad > 0 && start > 0 {
-		out[0] = append(L(S("↑", st.Dim)), dropCols(out[0], 1)...)
+		out[0] = append(L(Sp("↑", &st.Dim)), dropCols(out[0], 1)...)
 	}
 	if pad > 0 && start+vh < len(ents) {
-		out[height-1] = L(S("↓", st.Dim))
+		out[height-1] = L(Sp("↓", &st.Dim))
 	}
 	return out
 }
@@ -803,15 +803,15 @@ func dropCols(l Line, n int) Line {
 func (c *agentCenter) status(r centerRow, st *Styles) (string, Span) {
 	switch {
 	case r.group == groupNeedsYou && r.err:
-		return "Error", S("!", st.Red)
+		return "Error", Sp("!", &st.Red)
 	case r.group == groupNeedsYou:
-		return "Needs input", S("●", st.Red)
+		return "Needs input", Sp("●", &st.Red)
 	case r.group == groupWorking:
-		return "Working", S("●", st.Green)
+		return "Working", Sp("●", &st.Green)
 	case r.group == groupReady:
-		return "Ready", S("○", st.Accent)
+		return "Ready", Sp("○", &st.Accent)
 	}
-	return "Inactive", S("○", st.Dim)
+	return "Inactive", Sp("○", &st.Dim)
 }
 
 // taskMarker is Codex' style::task_marker: a blue ● for unread results, a
@@ -858,15 +858,15 @@ func (c *agentCenter) detailLines(width, height int, st *Styles) []Line {
 		effort = "Unknown"
 	}
 	lines := []Line{
-		L(S("Task details", st.Bold)), {},
-		L(S(r.title(), st.Bold)).Truncate(width),
+		L(Sp("Task details", &st.Bold)), {},
+		L(Sp(r.title(), &st.Bold)).Truncate(width),
 		L(dot, P(" "+status)), {},
-		L(S("Model: ", st.Dim), P(r.model())).Truncate(width),
-		L(S("Reasoning: ", st.Dim), P(sanitizeLine(effort))).Truncate(width), {},
-		L(S("Project", st.Dim)),
+		L(Sp("Model: ", &st.Dim), P(r.model())).Truncate(width),
+		L(Sp("Reasoning: ", &st.Dim), P(sanitizeLine(effort))).Truncate(width), {},
+		L(Sp("Project", &st.Dim)),
 	}
 	lines = append(lines, Wrap(L(P(sanitizeLine(r.Cwd))), width, nil, nil)...)
-	lines = append(lines, Line{}, L(S("Prompt", st.Dim)))
+	lines = append(lines, Line{}, L(Sp("Prompt", &st.Dim)))
 	prompt := strings.TrimSpace(sanitize(r.Preview))
 	if prompt == "" {
 		prompt = "No prompt available."
@@ -876,7 +876,7 @@ func (c *agentCenter) detailLines(width, height int, st *Styles) []Line {
 		pl = append(pl, Wrap(L(P(para)), width, nil, nil)...)
 	}
 	if len(pl) > 2 {
-		pl = append(pl[:1], L(S("…", st.Dim)))
+		pl = append(pl[:1], L(Sp("…", &st.Dim)))
 	}
 	lines = append(lines, pl...)
 	if len(lines) > height {

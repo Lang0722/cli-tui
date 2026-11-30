@@ -111,6 +111,19 @@ func blend(top, bottom [3]uint8, alpha float64) [3]uint8 {
 
 func toColor(c [3]uint8) color.Color { return color.RGBA{c[0], c[1], c[2], 255} }
 
+// stylesVersion is everything set after start that changes how cells
+// render: the pager's cached transcript is redrawn when it changes.
+type stylesVersion struct {
+	bg, fg                         [3]uint8
+	hasBg, hasFg, trueColor, label bool
+	cwd                            string
+	keys                           *keymap
+}
+
+func (s *Styles) version() stylesVersion {
+	return stylesVersion{s.bg, s.fg, s.hasBg, s.hasFg, s.trueColor, s.LinkLabelOnly, s.Cwd, s.Keys}
+}
+
 // SetBackground is called with the terminal's reported background color.
 // Like Codex, prompts get a fill 12% toward white on dark themes and 4%
 // toward black on light themes.

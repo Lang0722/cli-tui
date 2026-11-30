@@ -24,38 +24,49 @@ type pager struct {
 	static []Line
 	st     *Styles
 
-	cells int // committed cells already rendered into lines
-	// version identifies the cells rendered so far (conversation and
-	// edit count); when it changes they are rendered again.
+	// version identifies the cells rendered so far (conversation, edit
+	// count, styles); when it changes they are rendered again.
 	version func() any
-	ver     any
-	width   int
-	lines   []Line
-	offset  int
-	follow  bool // stick to the bottom as content grows
+	// store gives the transcript's rendering cache, kept on the
+	// conversation so that opening Ctrl+T again renders only the cells
+	// committed since (nil: the pager's own).
+	store func() *pagerCache
+	*pagerCache
+	offset int
+	follow bool // stick to the bottom as content grows
 
 	backtrack *backtrackState // Esc Esc prompt browsing, nil otherwise
-	cellStart []int           // first line of each committed cell
 
 	finding bool   // typing a find query
 	query   string // last accepted (or in-progress) query
 	matches []int  // line indexes containing query
 	cur     int
-	lower   []string // lowercased plain text of lines (find)
-	found   pagerFound
+}
+
+// pagerCache is the rendered pager content (committed cells only, for the
+// transcript) and its find index.
+type pagerCache struct {
+	cells     int // committed cells already rendered into lines
+	ver       any
+	width     int
+	lines     []Line
+	cellStart []int    // first line of each committed cell, then the end
+	lower     []string // lowercased plain text of lines (find)
+	found     pagerFound
 }
 
 func newTranscriptPager(source func() []Cell, live func(int) []Line, st *Styles) *pager {
-	return &pager{title: "T R A N S C R I P T", source: source, live: live, st: st, follow: true, offset: 1 << 30}
+	return &pager{title: "T R A N S C R I P T", source: source, live: live, st: st, follow: true, offset: 1 << 30, pagerCache: &pagerCache{}}
 }
 
 type pagerVersion struct {
-	c     *convo
-	edits int
+	c      *convo
+	edits  int
+	styles stylesVersion
 }
 
 func newStaticPager(title string, lines []Line, st *Styles) *pager {
-	return &pager{title: spaced(title), static: lines, st: st}
+	return &pager{title: spaced(title), static: lines, st: st, pagerCache: &pagerCache{}}
 }
 
 func spaced(s string) string { return strings.Join(strings.Split(strings.ToUpper(s), ""), " ") }
@@ -96,20 +107,22 @@ func (p *pager) content(width int) pagerLines {
 		}
 		return pagerLines{base: p.lines}
 	}
+	if p.store != nil {
+		p.pagerCache = p.store()
+	}
 	var ver any
 	if p.version != nil {
 		ver = p.version()
 	}
 	cells := p.source()
 	if width != p.width || ver != p.ver || len(cells) < p.cells {
-		p.width, p.ver, p.cells, p.lines, p.cellStart = width, ver, 0, nil, nil
-		p.lower, p.found = nil, pagerFound{}
+		*p.pagerCache = pagerCache{width: width, ver: ver}
 	}
 	for ; p.cells < len(cells); p.cells++ {
 		if len(p.lines) > 0 {
 			p.lines = append(p.lines, Line{})
 		}
-		p.cellStart = append(p.cellStart, len(p.lines))
+		p.cellStart = append(p.cellStart[:p.cells], len(p.lines))
 		p.lines = append(p.lines, detailLines(cells[p.cells], width, p.st)...)
 	}
 	p.cellStart = append(p.cellStart[:p.cells], len(p.lines))
@@ -274,34 +287,34 @@ func (p *pager) render(width, height int) string {
 	for strw(head)+2 <= width {
 		head += "/ "
 	}
-	out := []Line{L(S(head, st.Dim)).Truncate(width)}
+	out := []Line{L(Sp(head, &st.Dim)).Truncate(width)}
 	for i := p.offset; i < min(lines.len(), p.offset+body); i++ {
 		l := lines.at(i)
 		if q != "" {
 			l = highlightQuery(l, q, st)
 		}
 		if i >= selFrom && i < selTo {
-			l = append(L(S("▌", st.AccentB)), dropFirstCell(l)...)
+			l = append(L(Sp("▌", &st.AccentB)), dropFirstCell(l)...)
 		}
 		out = append(out, l.Truncate(width))
 	}
 	for len(out) < body+1 {
-		out = append(out, L(S("~", st.Dim)))
+		out = append(out, L(Sp("~", &st.Dim)))
 	}
 	pct := 100
 	if maxOff > 0 {
 		pct = p.offset * 100 / maxOff
 	}
 	label := fmt.Sprintf(" %d%% ─", pct)
-	out = append(out, L(S(strings.Repeat("─", max(0, width-strw(label)))+label, st.Dim)))
-	k := func(s string) Span { return S(s, st.Bold) }
-	d := func(s string) Span { return S(s, st.Dim) }
+	out = append(out, L(Sp(strings.Repeat("─", max(0, width-strw(label)))+label, &st.Dim)))
+	k := func(s string) Span { return Sp(s, &st.Bold) }
+	d := func(s string) Span { return Sp(s, &st.Dim) }
 	if p.backtrack != nil {
 		out = append(out, L(P(" "), d("Browsing transcript · "), k("↑↓/jk"), d(" scroll · "), k("←→/hl"), d(" prompts · "), k("↵"), d(" rewind · "), k("esc"), d(" back")).Truncate(width), L(P(" "), d("Rewinding drops the selected prompt and everything after it; files are not reverted.")).Truncate(width))
 		return renderLines(out)
 	}
 	if p.finding {
-		out = append(out, L(P(" "), d("Find: "), S(p.query, st.Accent)).Truncate(width),
+		out = append(out, L(P(" "), d("Find: "), Sp(p.query, &st.Accent)).Truncate(width),
 			L(P(" "), k("enter"), d(" accept · "), k("esc"), d(" cancel")).Truncate(width))
 	} else {
 		second := L(P(" "))
@@ -314,7 +327,7 @@ func (p *pager) render(width, height int) string {
 		if len(p.matches) > 0 {
 			second = append(second, d(" · "), k("n/N"), d(fmt.Sprintf(" next/prev (%d/%d)", p.cur+1, len(p.matches))))
 		} else if p.query != "" {
-			second = append(second, d(" · no matches for "), S(p.query, st.Accent))
+			second = append(second, d(" · no matches for "), Sp(p.query, &st.Accent))
 		}
 		out = append(out, L(P(" "), k("↑/↓"), d(" to scroll · "), k("pgup/pgdn"), d(" to page · "), k("home/end"), d(" to jump")).Truncate(width), second.Truncate(width))
 	}
@@ -400,15 +413,15 @@ func gitDiffCell(out string, st *Styles) Cell {
 	for _, l := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
 		switch {
 		case strings.HasPrefix(l, "diff --git"), strings.HasPrefix(l, "index "), strings.HasPrefix(l, "new file"), strings.HasPrefix(l, "deleted file"):
-			lines = append(lines, L(S(l, st.Bold)))
+			lines = append(lines, L(Sp(l, &st.Bold)))
 		case strings.HasPrefix(l, "+++"), strings.HasPrefix(l, "---"):
-			lines = append(lines, L(S(l, st.Bold)))
+			lines = append(lines, L(Sp(l, &st.Bold)))
 		case strings.HasPrefix(l, "@@"):
-			lines = append(lines, L(S(l, st.Accent)))
+			lines = append(lines, L(Sp(l, &st.Accent)))
 		case strings.HasPrefix(l, "+"):
-			lines = append(lines, L(S(l, st.Green)))
+			lines = append(lines, L(Sp(l, &st.Green)))
 		case strings.HasPrefix(l, "-"):
-			lines = append(lines, L(S(l, st.Red)))
+			lines = append(lines, L(Sp(l, &st.Red)))
 		default:
 			lines = append(lines, L(P(l)))
 		}

@@ -73,17 +73,17 @@ func (m *model) mcpLoadingLines() []Line {
 	if !m.mcpWanted {
 		return nil
 	}
-	return []Line{L(S("•", m.st.Dim), P(" "), S("Loading MCP inventory", m.st.Bold), S("…", m.st.Dim))}
+	return []Line{L(Sp("•", &m.st.Dim), P(" "), Sp("Loading MCP inventory", &m.st.Bold), Sp("…", &m.st.Dim))}
 }
 
 // mcpOutputLines renders /mcp (Codex new_mcp_tools_output_from_statuses,
 // or empty_mcp_output without servers).
 func mcpOutputLines(servers []protocol.McpServerStatus, verbose bool, st *Styles) []Line {
-	out := []Line{L(S("/mcp", st.Magenta)), {}, L(P("🔌  "), S("MCP Tools", st.Bold)), {}}
+	out := []Line{L(Sp("/mcp", &st.Magenta)), {}, L(P("🔌  "), Sp("MCP Tools", &st.Bold)), {}}
 	if len(servers) == 0 {
 		return append(out,
-			L(S("  • No MCP servers configured.", st.Italic)),
-			L(S("    See the ", st.Dim), S("MCP docs", st.Dim.Underline(true)), S(" to configure them.", st.Dim)))
+			L(Sp("  • No MCP servers configured.", &st.Italic)),
+			L(Sp("    See the ", &st.Dim), S("MCP docs", st.Dim.Underline(true)), Sp(" to configure them.", &st.Dim)))
 	}
 	servers = append([]protocol.McpServerStatus(nil), servers...)
 	sort.SliceStable(servers, func(i, j int) bool { return servers[i].Name < servers[j].Name })
@@ -92,7 +92,7 @@ func mcpOutputLines(servers []protocol.McpServerStatus, verbose bool, st *Styles
 		anyTools = anyTools || len(s.Tools) > 0
 	}
 	if !anyTools && verbose {
-		out = append(out, L(S("  • No MCP tools available.", st.Italic)), Line{})
+		out = append(out, L(Sp("  • No MCP tools available.", &st.Italic)), Line{})
 	}
 	for _, s := range servers {
 		label, style := mcpStatusLabel(s, st)
@@ -100,7 +100,7 @@ func mcpOutputLines(servers []protocol.McpServerStatus, verbose bool, st *Styles
 		if len(s.Tools) == 1 {
 			unit = "tool"
 		}
-		out = append(out, L(S("  • ", style), S(sanitizeLine(s.Name), st.Bold), P(": "), S(label, style), S(" ("+itoa(len(s.Tools))+" "+unit+")", st.Dim)))
+		out = append(out, L(S("  • ", style), Sp(sanitizeLine(s.Name), &st.Bold), P(": "), S(label, style), Sp(" ("+itoa(len(s.Tools))+" "+unit+")", &st.Dim)))
 		if !verbose {
 			continue
 		}
@@ -123,7 +123,7 @@ func mcpOutputLines(servers []protocol.McpServerStatus, verbose bool, st *Styles
 				if i > 0 {
 					l = append(l, P(", "))
 				}
-				l = append(l, P(sanitizeLine(orName(r.Title, r.Name))+" "), S("("+sanitizeLine(r.URI)+")", st.Dim))
+				l = append(l, P(sanitizeLine(orName(r.Title, r.Name))+" "), Sp("("+sanitizeLine(r.URI)+")", &st.Dim))
 			}
 			out = append(out, l)
 		}
@@ -135,14 +135,14 @@ func mcpOutputLines(servers []protocol.McpServerStatus, verbose bool, st *Styles
 				if i > 0 {
 					l = append(l, P(", "))
 				}
-				l = append(l, P(sanitizeLine(orName(r.Title, r.Name))+" "), S("("+sanitizeLine(r.URITemplate)+")", st.Dim))
+				l = append(l, P(sanitizeLine(orName(r.Title, r.Name))+" "), Sp("("+sanitizeLine(r.URITemplate)+")", &st.Dim))
 			}
 			out = append(out, l)
 		}
 		out = append(out, Line{})
 	}
 	if !verbose {
-		out = append(out, Line{}, L(S("  Use /mcp verbose for tools and resources.", st.Dim)))
+		out = append(out, Line{}, L(Sp("  Use /mcp verbose for tools and resources.", &st.Dim)))
 	}
 	return out
 }
@@ -703,7 +703,7 @@ func (e *elicitation) promptText() string {
 
 func (e *elicitation) footerTips(km *keymap, st *Styles) []Line {
 	k := func(s string) Span { return S(s, st.Dim.Bold(true)) }
-	d := func(s string) Span { return S(s, st.Dim) }
+	d := func(s string) Span { return Sp(s, &st.Dim) }
 	submit := "enter"
 	if e.isSelect() && km != nil {
 		if p := km.primary("list.accept"); p != "" {
@@ -735,7 +735,7 @@ func (e *elicitation) Lines(width, maxH int, km *keymap, st *Styles) (out []Line
 	inner := max(width-4, 10)
 	out = append(out, Line{})
 	if e.threadLabel != "" {
-		out = append(out, Wrap(L(S("Thread: "+sanitizeLine(e.threadLabel), st.Bold)), width, L(P("  ")), L(P("  ")))...)
+		out = append(out, Wrap(L(Sp("Thread: "+sanitizeLine(e.threadLabel), &st.Bold)), width, L(P("  ")), L(P("  ")))...)
 		out = append(out, Line{})
 	}
 	n, _ := e.unanswered()
@@ -743,7 +743,7 @@ func (e *elicitation) Lines(width, maxH int, km *keymap, st *Styles) (out []Line
 	if n > 0 {
 		progress += " (" + itoa(n) + " required unanswered)"
 	}
-	out = append(out, L(P("  "), S(progress, st.Dim)))
+	out = append(out, L(P("  "), Sp(progress, &st.Dim)))
 	style := st.Accent
 	if e.value(e.cur) != nil {
 		style = st.Plain
@@ -764,9 +764,9 @@ func (e *elicitation) Lines(width, maxH int, km *keymap, st *Styles) (out []Line
 			label := itoa(i+1) + ". " + o.label
 			var l Line
 			if i == a.sel {
-				l = L(S("› ", st.AccentB), S(label, st.AccentB))
+				l = L(Sp("› ", &st.AccentB), Sp(label, &st.AccentB))
 			} else {
-				l = L(P("  "), S(label, st.Plain))
+				l = L(P("  "), Sp(label, &st.Plain))
 			}
 			if o.desc == "" {
 				input = append(input, append(L(P("  ")), l...).Truncate(width))
@@ -775,10 +775,10 @@ func (e *elicitation) Lines(width, maxH int, km *keymap, st *Styles) (out []Line
 			pad := strings.Repeat(" ", nameW-strw(label)+2)
 			col := 4 + nameW + 2
 			if col+10 > width {
-				input = append(input, append(append(L(P("  ")), l...), P(pad), S(o.desc, st.Dim)).Truncate(width))
+				input = append(input, append(append(L(P("  ")), l...), P(pad), Sp(o.desc, &st.Dim)).Truncate(width))
 				continue
 			}
-			input = append(input, Wrap(L(S(o.desc, st.Dim)), width, append(append(L(P("  ")), l...), P(pad)), L(P(strings.Repeat(" ", col))))...)
+			input = append(input, Wrap(L(Sp(o.desc, &st.Dim)), width, append(append(L(P("  ")), l...), P(pad)), L(P(strings.Repeat(" ", col))))...)
 		}
 	} else {
 		ph := "Type your answer"
@@ -793,12 +793,12 @@ func (e *elicitation) Lines(width, maxH int, km *keymap, st *Styles) (out []Line
 	}
 	var footer []Line
 	if e.err != "" {
-		footer = append(footer, L(P("  "), S(e.err, st.AccentB)))
+		footer = append(footer, L(P("  "), Sp(e.err, &st.AccentB)))
 	}
 	tips := L(P("  "))
 	for i, t := range e.footerTips(km, st) {
 		if i > 0 {
-			tips = append(tips, S(" | ", st.Dim))
+			tips = append(tips, Sp(" | ", &st.Dim))
 		}
 		tips = append(tips, t...)
 	}

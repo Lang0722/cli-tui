@@ -144,14 +144,14 @@ func (a *approval) Lines(width int, maxHeight int, cwd string, st *Styles) []Lin
 		title = sanitizeLine(a.server) + " needs your approval."
 	}
 	out = append(out, Line{})
-	out = append(out, Wrap(L(S(title, st.Bold)), width, L(P("  ")), L(P("  ")))...)
+	out = append(out, Wrap(L(Sp(title, &st.Bold)), width, L(P("  ")), L(P("  ")))...)
 	out = append(out, Line{})
 	if a.threadLabel != "" {
-		out = append(out, Wrap(L(S("Thread: "+sanitizeLine(a.threadLabel), st.Bold)), width, L(P("  ")), L(P("  ")))...)
+		out = append(out, Wrap(L(Sp("Thread: "+sanitizeLine(a.threadLabel), &st.Bold)), width, L(P("  ")), L(P("  ")))...)
 		out = append(out, Line{})
 	}
 	if r := strings.TrimSpace(a.reason); r != "" && a.kind != approveElicit {
-		out = append(out, Wrap(L(S("Reason: ", st.Plain), S(sanitize(r), st.Italic)), width, L(P("  ")), L(P("  ")))...)
+		out = append(out, Wrap(L(Sp("Reason: ", &st.Plain), Sp(sanitize(r), &st.Italic)), width, L(P("  ")), L(P("  ")))...)
 		out = append(out, Line{})
 	}
 
@@ -166,7 +166,7 @@ func (a *approval) Lines(width int, maxHeight int, cwd string, st *Styles) []Lin
 	if len(body) > bodyBudget {
 		// Codex: "[… N lines] ⌃a view all" opens the full request in a pager.
 		extra := len(body) - bodyBudget + 1
-		body = append(body[:bodyBudget-1:bodyBudget-1], L(P("    "), S("[… "+itoa(extra)+" lines] ", st.Dim), S(keyLabel(a.keyHint("approval.open_fullscreen")), st.Bold), S(" view all", st.Dim)))
+		body = append(body[:bodyBudget-1:bodyBudget-1], L(P("    "), Sp("[… "+itoa(extra)+" lines] ", &st.Dim), Sp(keyLabel(a.keyHint("approval.open_fullscreen")), &st.Bold), Sp(" view all", &st.Dim)))
 	}
 	out = append(out, body...)
 	out = append(out, Line{}, Line{}) // Codex: two rows before the options
@@ -175,21 +175,21 @@ func (a *approval) Lines(width int, maxHeight int, cwd string, st *Styles) []Lin
 		num := itoa(i+1) + ". "
 		var key Span
 		if h := a.optionHint(o); h != "" {
-			key = S(" ("+h+")", st.Dim)
+			key = Sp(" ("+h+")", &st.Dim)
 		}
 		var l Line
 		if i == a.selected {
-			l = L(S(num+o.label, st.AccentB), key)
-			out = append(out, Wrap(l, width, L(S("› ", st.AccentB)), L(P(strings.Repeat(" ", 2+len(num)))))...)
+			l = L(Sp(num+o.label, &st.AccentB), key)
+			out = append(out, Wrap(l, width, L(Sp("› ", &st.AccentB)), L(P(strings.Repeat(" ", 2+len(num)))))...)
 		} else {
-			l = L(S(num, st.Dim), S(o.label, st.Plain), key)
+			l = L(Sp(num, &st.Dim), Sp(o.label, &st.Plain), key)
 			out = append(out, Wrap(l, width, L(P("  ")), L(P(strings.Repeat(" ", 2+len(num)))))...)
 		}
 	}
-	hint := L(P("  "), S("Press ", st.Dim), S(a.keyHint("list.accept"), st.Bold), S(" to confirm or ", st.Dim), S(a.keyHint("approval.decline"), st.Bold), S(" to cancel", st.Dim))
+	hint := L(P("  "), Sp("Press ", &st.Dim), Sp(a.keyHint("list.accept"), &st.Bold), Sp(" to confirm or ", &st.Dim), Sp(a.keyHint("approval.decline"), &st.Bold), Sp(" to cancel", &st.Dim))
 	if a.threadLabel != "" {
 		if o := a.keyHint("approval.open_thread"); o != "" {
-			hint = append(hint, S(" or ", st.Dim), S(o, st.Bold), S(" to open thread", st.Dim))
+			hint = append(hint, Sp(" or ", &st.Dim), Sp(o, &st.Bold), Sp(" to open thread", &st.Dim))
 		}
 	}
 	out = append(out, Line{}, hint.Truncate(width))
@@ -221,7 +221,7 @@ func (a *approval) optionHint(o approvalOption) string {
 func (a *approval) body(width int, cwd string, st *Styles) []Line {
 	var body []Line
 	if a.kind == approveElicit {
-		body = append(body, L(P("  Server: "), S(sanitizeLine(a.server), st.Bold)), Line{})
+		body = append(body, L(P("  Server: "), Sp(sanitizeLine(a.server), &st.Bold)), Line{})
 		for _, para := range strings.Split(sanitize(a.reason), "\n") {
 			body = append(body, Wrap(L(P(para)), width, L(P("  ")), L(P("  ")))...)
 		}
@@ -231,16 +231,16 @@ func (a *approval) body(width int, cwd string, st *Styles) []Line {
 		for i, l := range strings.Split(displayCommand(a.command), "\n") {
 			pre := L(P("  ")) // Codex continues multi-line commands at 2 spaces
 			if i == 0 {
-				pre = L(P("  "), S("$ ", st.Dim))
+				pre = L(P("  "), Sp("$ ", &st.Dim))
 			}
 			body = append(body, Wrap(highlightShell(l, st), width, pre, L(P("  ")))...)
 		}
 		if a.cwd != "" && a.cwd != cwd {
-			body = append(body, L(P("  "), S("in "+tildePath(a.cwd), st.Dim)))
+			body = append(body, L(P("  "), Sp("in "+tildePath(a.cwd), &st.Dim)))
 		}
 		return body
 	}
-	body = renderPatch(a.changes, cwd, "Proposed Change", width-2, st, 0, S("•", st.Plain))
+	body = renderPatch(a.changes, cwd, "Proposed Change", width-2, st, 0, Sp("•", &st.Plain))
 	for i := range body {
 		body[i] = append(L(P("  ")), body[i]...)
 	}
@@ -274,14 +274,14 @@ func decisionCell(a *approval, d protocol.ReviewDecision, agent string, st *Styl
 	}
 	switch d {
 	case protocol.DecisionApproved:
-		return textCell{bullet: S("✔", st.Green), body: L(P("You "), S("approved", st.Bold), P(" "+agent+" to "), S(what, st.Dim), P(" this time"))}
+		return textCell{bullet: Sp("✔", &st.Green), body: L(P("You "), Sp("approved", &st.Bold), P(" "+agent+" to "), Sp(what, &st.Dim), P(" this time"))}
 	case protocol.DecisionApprovedForPrefix:
-		return textCell{bullet: S("✔", st.Green), body: L(P("You "), S("approved", st.Bold), P(" "+agent+" to always run commands that start with "), S(truncatePrefix(displayCommand(a.prefix)), st.Dim))}
+		return textCell{bullet: Sp("✔", &st.Green), body: L(P("You "), Sp("approved", &st.Bold), P(" "+agent+" to always run commands that start with "), Sp(truncatePrefix(displayCommand(a.prefix)), &st.Dim))}
 	case protocol.DecisionApprovedForSession:
-		return textCell{bullet: S("✔", st.Green), body: L(P("You "), S("approved", st.Bold), P(" "+agent+" to "), S(what, st.Dim), P(" for this session"))}
+		return textCell{bullet: Sp("✔", &st.Green), body: L(P("You "), Sp("approved", &st.Bold), P(" "+agent+" to "), Sp(what, &st.Dim), P(" for this session"))}
 	case protocol.DecisionDenied:
-		return textCell{bullet: S("✗", st.Red), body: L(P("You "), S("did not approve", st.Bold), P(" "+agent+" to "), S(what, st.Dim))}
+		return textCell{bullet: Sp("✗", &st.Red), body: L(P("You "), Sp("did not approve", &st.Bold), P(" "+agent+" to "), Sp(what, &st.Dim))}
 	default:
-		return textCell{bullet: S("✗", st.Red), body: L(P("You "), S("canceled", st.Bold), P(" the request to "), S(what, st.Dim))}
+		return textCell{bullet: Sp("✗", &st.Red), body: L(P("You "), Sp("canceled", &st.Bold), P(" the request to "), Sp(what, &st.Dim))}
 	}
 }

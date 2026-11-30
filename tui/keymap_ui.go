@@ -520,12 +520,12 @@ func (u *keymapUI) focusAction(km *keymap, id string) {
 
 func (m *model) keymapLines(width, height int) []Line {
 	u, st, km := m.keymapUI, m.st, m.keys
-	dim := func(s string) Span { return S(s, st.Dim) }
+	dim := func(s string) Span { return Sp(s, &st.Dim) }
 	out := []Line{{}}
 	switch u.screen {
 	case kmList:
 		acts := u.tabActions(km)
-		out = append(out, L(P("  "), S("Keymap", st.Bold)), L(P("  "), dim(kmTabs[u.tab].desc)))
+		out = append(out, L(P("  "), Sp("Keymap", &st.Bold)), L(P("  "), dim(kmTabs[u.tab].desc)))
 		custom, unbound := 0, 0
 		for _, a := range kmActions {
 			if km.custom[a.id()] {
@@ -559,7 +559,7 @@ func (m *model) keymapLines(width, height int) []Line {
 			if i == u.tab {
 				tabs = append(tabs, S(" "+name+" ", st.AccentB.Reverse(true)), P(" "))
 			} else {
-				tabs = append(tabs, S(" "+name+" ", st.Dim), P(" "))
+				tabs = append(tabs, Sp(" "+name+" ", &st.Dim), P(" "))
 			}
 		}
 		if tabs.Width() > width {
@@ -569,17 +569,17 @@ func (m *model) keymapLines(width, height int) []Line {
 				start++
 			}
 			tabs = append(L(P(" ")), tabsFrom(tabs, start)...)
-			tabs = append(tabs.Truncate(width-2), S(" ›", st.Dim))
+			tabs = append(tabs.Truncate(width-2), Sp(" ›", &st.Dim))
 		}
 		out = append(out, tabs, Line{})
 		if u.query == "" {
 			out = append(out, L(P("  "), dim("Type to search shortcuts")))
 		} else {
-			out = append(out, L(P("  "), S(tailWidth(u.query, width-2), st.Plain)))
+			out = append(out, L(P("  "), Sp(tailWidth(u.query, width-2), &st.Plain)))
 		}
 		out = append(out, Line{})
 		if u.isDebugTab() {
-			out = append(out, L(S("› ", st.Accent), S("Inspect keypresses", st.Accent), P("  "), dim("Press Enter, then any key to inspect it (Ctrl+C exits)")).Truncate(width))
+			out = append(out, L(Sp("› ", &st.Accent), Sp("Inspect keypresses", &st.Accent), P("  "), dim("Press Enter, then any key to inspect it (Ctrl+C exits)")).Truncate(width))
 			out = append(out, Line{}, L(P("  "), dim("enter start inspector · esc close")))
 			return out
 		}
@@ -615,12 +615,12 @@ func (m *model) keymapLines(width, height int) []Line {
 			if i == u.selected {
 				cursor, nameSt = "› ", st.Accent
 			}
-			ind := S("  ", st.Plain)
+			ind := Sp("  ", &st.Plain)
 			switch {
 			case km.custom[a.id()]:
-				ind = S("* ", st.Accent)
+				ind = Sp("* ", &st.Accent)
 			case len(km.raw[a.id()]) == 0:
-				ind = S("- ", st.Dim)
+				ind = Sp("- ", &st.Dim)
 			}
 			sum := km.summary(a.id())
 			sumSt := st.Plain
@@ -628,7 +628,7 @@ func (m *model) keymapLines(width, height int) []Line {
 				sumSt = st.Dim
 			}
 			ctx := fmt.Sprintf("%-12s ", contextLabel(a.ctx))
-			l := L(S(cursor, nameSt), S(ctx, st.Dim), ind, S(a.label(), nameSt), P(strings.Repeat(" ", labelW-strw(a.label())+2)), S(sum, sumSt))
+			l := L(S(cursor, nameSt), Sp(ctx, &st.Dim), ind, S(a.label(), nameSt), P(strings.Repeat(" ", labelW-strw(a.label())+2)), S(sum, sumSt))
 			out = append(out, l.Truncate(width))
 		}
 		if u.scroll+visible < len(acts) {
@@ -645,17 +645,17 @@ func (m *model) keymapLines(width, height int) []Line {
 				src = "Custom root override"
 			}
 			out = append(out,
-				L(P("  "), S("Edit Shortcut", st.Bold)),
-				L(P("  "), S(a.label(), st.Plain), dim(" · "+contextLabel(a.ctx))),
-				L(P("  "), dim("Current "), S(cur, st.Plain), dim(" · "+src)),
+				L(P("  "), Sp("Edit Shortcut", &st.Bold)),
+				L(P("  "), Sp(a.label(), &st.Plain), dim(" · "+contextLabel(a.ctx))),
+				L(P("  "), dim("Current "), Sp(cur, &st.Plain), dim(" · "+src)),
 				L(P("  "), dim("Config `"+kmPath(id)+"`")),
 				L(P("  "), dim(a.desc)), Line{})
 		case kmReplaceOne:
-			out = append(out, L(P("  "), S("Replace Binding", st.Bold)), L(P("  "), S(a.label(), st.Plain), dim(" · "+id)),
+			out = append(out, L(P("  "), Sp("Replace Binding", &st.Bold)), L(P("  "), Sp(a.label(), &st.Plain), dim(" · "+id)),
 				L(P("  "), dim("Choose the binding to replace.")), Line{})
 		case kmConflict:
-			out = append(out, L(P("  "), S("Shortcut Conflict", st.Bold)), L(P("  "), S(fmt.Sprintf("%s cannot use `%s`.", id, u.conflictKey), st.Plain)))
-			out = append(out, Wrap(L(S(u.conflictErr, st.Red)), width, L(P("  ")), L(P("  ")))...)
+			out = append(out, L(P("  "), Sp("Shortcut Conflict", &st.Bold)), L(P("  "), Sp(fmt.Sprintf("%s cannot use `%s`.", id, u.conflictKey), &st.Plain)))
+			out = append(out, Wrap(L(Sp(u.conflictErr, &st.Red)), width, L(P("  ")), L(P("  ")))...)
 			out = append(out, Line{})
 		}
 		labelW := 0
@@ -688,9 +688,9 @@ func (m *model) keymapLines(width, height int) []Line {
 		out = append(out, L(P("  "), dim("enter select · esc back")))
 	case kmCapture:
 		a := u.action
-		out = append(out, L(P("  "), S("Remap Shortcut", st.Bold)),
-			L(P("  "), dim("Action: "), S(a.label(), st.Plain), dim("  "+a.id())),
-			L(P("  "), dim("Current: "), S(km.summary(a.id()), st.Plain)), Line{})
+		out = append(out, L(P("  "), Sp("Remap Shortcut", &st.Bold)),
+			L(P("  "), dim("Action: "), Sp(a.label(), &st.Plain), dim("  "+a.id())),
+			L(P("  "), dim("Current: "), Sp(km.summary(a.id()), &st.Plain)), Line{})
 		instr := "Press the new key now. Esc cancels."
 		switch {
 		case u.chord && u.first == "":
@@ -700,15 +700,15 @@ func (m *model) keymapLines(width, height int) []Line {
 		case u.leader:
 			instr = "Press the key that follows the configured leader. Esc cancels."
 		}
-		out = append(out, L(P("  "), S(instr, st.Plain)))
+		out = append(out, L(P("  "), Sp(instr, &st.Plain)))
 		if !m.kittyKeys {
 			out = append(out, Wrap(L(dim(legacyKeysNote)), width, L(P("  ")), L(P("  ")))...)
 		}
 		if u.captureErr != "" {
-			out = append(out, Wrap(L(S("Error: "+u.captureErr, st.Red)), width, L(P("  ")), L(P("  ")))...)
+			out = append(out, Wrap(L(Sp("Error: "+u.captureErr, &st.Red)), width, L(P("  ")), L(P("  ")))...)
 		}
 	case kmDebug:
-		out = append(out, L(P("  "), S("Keypress Inspector", st.Bold)),
+		out = append(out, L(P("  "), Sp("Keypress Inspector", &st.Bold)),
 			L(P("  "), dim("Press any key to see what the TUI receives. Esc is inspected; Ctrl+C closes.")).Truncate(width))
 		if !u.haveKey && time.Since(u.debugAt) > 3*time.Second {
 			out = append(out, Wrap(L(dim("Still waiting? If nothing changes when you press a key, your terminal is not sending that key. Only received keys can be assigned as shortcuts.")), width, L(P("  ")), L(P("  ")))...)
@@ -725,13 +725,13 @@ func (m *model) keymapLines(width, height int) []Line {
 		if !m.kittyKeys {
 			out = append(out, Wrap(L(dim(legacyKeysNote)), width, L(P("  ")), L(P("  ")))...)
 		}
-		out = append(out, L(P("  "), dim("Detected: "), S(k.String(), st.Plain)))
+		out = append(out, L(P("  "), dim("Detected: "), Sp(k.String(), &st.Plain)))
 		if err != nil {
-			out = append(out, L(P("  "), dim("Config key: "), S(err.Error(), st.Red)).Truncate(width))
+			out = append(out, L(P("  "), dim("Config key: "), Sp(err.Error(), &st.Red)).Truncate(width))
 		} else {
-			out = append(out, L(P("  "), dim("Config key: "), S(spec, st.Plain)))
+			out = append(out, L(P("  "), dim("Config key: "), Sp(spec, &st.Plain)))
 			if alt := m.shiftedLegacySpec(spec); alt != "" {
-				out = append(out, L(P("  "), dim("Also matches: "), S(alt, st.Plain), dim(" (when "+spec+" is unbound)")).Truncate(width))
+				out = append(out, L(P("  "), dim("Also matches: "), Sp(alt, &st.Plain), dim(" (when "+spec+" is unbound)")).Truncate(width))
 			}
 		}
 		out = append(out, L(P("  "), dim(fmt.Sprintf("Raw event: code=%q, modifiers=%s, text=%q", k.Code, modString(k.Mod), k.Text))).Truncate(width), Line{})
@@ -749,7 +749,7 @@ func (m *model) keymapLines(width, height int) []Line {
 					if chord {
 						note = " (chord prefix)"
 					}
-					out = append(out, L(P("    - "), S(a.id(), st.Plain), dim(fmt.Sprintf(" (%s) - %s %s%s", a.label(), a.desc, tag, note))).Truncate(width))
+					out = append(out, L(P("    - "), Sp(a.id(), &st.Plain), dim(fmt.Sprintf(" (%s) - %s %s%s", a.label(), a.desc, tag, note))).Truncate(width))
 					found = true
 				}
 			}
@@ -796,10 +796,10 @@ func (m *model) chordHUD(w int) []Line {
 		return nil
 	}
 	st := m.st
-	out := []Line{{}, L(P("  "), S(keyLabel(p.first), st.Bold), S(" …", st.Dim))}
+	out := []Line{{}, L(P("  "), Sp(keyLabel(p.first), &st.Bold), Sp(" …", &st.Dim))}
 	for _, o := range m.keys.chordOptions(p) {
-		out = append(out, L(P("    "), S(o[0], st.Accent), P("  "), S(o[1], st.Plain)).Truncate(w))
+		out = append(out, L(P("    "), Sp(o[0], &st.Accent), P("  "), Sp(o[1], &st.Plain)).Truncate(w))
 	}
-	out = append(out, L(P("  "), S("esc", st.Bold), S(" cancel", st.Dim)))
+	out = append(out, L(P("  "), Sp("esc", &st.Bold), Sp(" cancel", &st.Dim)))
 	return out
 }

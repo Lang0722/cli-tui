@@ -122,9 +122,9 @@ func (c *execCell) render(width int, st *Styles, detail bool) []Line {
 func (c *execCell) exploringLines(width int, st *Styles) []Line {
 	var head Line
 	if c.finished() {
-		head = L(S("• ", st.Plain), S("Explored", st.Bold))
+		head = L(Sp("• ", &st.Plain), Sp("Explored", &st.Bold))
 	} else {
-		head = append(L(S("• ", st.Dim)), st.Shimmer("Exploring")...)
+		head = append(L(Sp("• ", &st.Dim)), st.Shimmer("Exploring")...)
 	}
 	out := []Line{head}
 
@@ -191,9 +191,9 @@ func (c *execCell) exploringLines(width int, st *Styles) []Line {
 	for i, r := range rows {
 		f := L(P("    "))
 		if i == 0 {
-			f = L(S("  └ ", st.Dim))
+			f = L(Sp("  └ ", &st.Dim))
 		}
-		out = append(out, Wrap(append(L(S(r.label, st.Accent), P(" "), P(sanitizeLine(r.body))), r.exit...), width, f, L(P("      ")))...)
+		out = append(out, Wrap(append(L(Sp(r.label, &st.Accent), P(" "), P(sanitizeLine(r.body))), r.exit...), width, f, L(P("      ")))...)
 	}
 	return out
 }
@@ -216,17 +216,17 @@ func commandLines(x *execCall, width int, st *Styles, detail bool) []Line {
 	case x.frozen:
 		// Codex: a background terminal's cell committed while it runs
 		// shows the command only.
-		head = L(S("• ", st.Dim), S("Started", st.Bold))
+		head = L(Sp("• ", &st.Dim), Sp("Started", &st.Bold))
 	case !x.done:
-		bullet := S("• ", st.Dim)
+		bullet := Sp("• ", &st.Dim)
 		if blinkOff() {
-			bullet = S("◦ ", st.Dim)
+			bullet = Sp("◦ ", &st.Dim)
 		}
 		head = append(L(bullet), st.Shimmer("Running")...)
 	case x.exit == 0:
-		head = L(S("• ", st.GreenB), S(verb, st.Bold))
+		head = L(Sp("• ", &st.GreenB), Sp(verb, &st.Bold))
 	default:
-		head = L(S("• ", st.RedB), S(verb, st.Bold))
+		head = L(Sp("• ", &st.RedB), Sp(verb, &st.Bold))
 	}
 	cmdRows := strings.Split(displayCommand(x.command), "\n")
 	const maxContinuation = 2
@@ -237,7 +237,7 @@ func commandLines(x *execCall, width int, st *Styles, detail bool) []Line {
 	var cmdLines []Line
 	for _, r := range cmdRows {
 		for _, piece := range Wrap(highlightShell(r, st), wrapW, nil, nil) {
-			pre := L(S("  │ ", st.Dim))
+			pre := L(Sp("  │ ", &st.Dim))
 			if len(cmdLines) == 0 {
 				pre = header
 			}
@@ -246,7 +246,7 @@ func commandLines(x *execCall, width int, st *Styles, detail bool) []Line {
 	}
 	if !detail && len(cmdLines) > 1+maxContinuation {
 		extra := len(cmdLines) - 1 - maxContinuation
-		cmdLines = append(cmdLines[:1+maxContinuation], L(S("  │ ", st.Dim), S(fmt.Sprintf("… +%d %s", extra, pluralWord(extra, "line")), st.Dim)))
+		cmdLines = append(cmdLines[:1+maxContinuation], L(Sp("  │ ", &st.Dim), Sp(fmt.Sprintf("… +%d %s", extra, pluralWord(extra, "line")), &st.Dim)))
 	}
 	out := cmdLines
 	if x.frozen {
@@ -262,6 +262,11 @@ func commandLines(x *execCall, width int, st *Styles, detail bool) []Line {
 		mode = outputMiddle
 	}
 	if detail {
+		if !x.done {
+			// A running command's Ctrl+T rows are cached between frames.
+			return append(out, x.output.transcriptRows(width, st, x.exit != 0)...)
+		}
+		x.output.dropRows()
 		mode = outputFull
 	}
 	return append(out, outputLines(lines, width, st, x.exit != 0, mode)...)
@@ -301,10 +306,10 @@ func highlightShell(s string, st *Styles) Line {
 		case t == "":
 			out = append(out, P(f))
 		case first:
-			out = append(out, S(f, st.Plain))
+			out = append(out, Sp(f, &st.Plain))
 			first = false
 		case t == "|" || t == "&&" || t == "||" || t == ";":
-			out = append(out, S(f, st.Dim))
+			out = append(out, Sp(f, &st.Dim))
 			first = true
 		default:
 			out = append(out, P(f))

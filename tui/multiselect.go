@@ -185,13 +185,13 @@ func (p *surfacePicker) Lines(width int, preview Line, st *Styles) []Line {
 	if p.kind == surfaceTitle {
 		title, sub = "Configure Terminal Title", "Select which items to display in the terminal title."
 	}
-	out := []Line{{}, L(P("  "), S(title, st.Bold))}
-	out = append(out, Wrap(L(S(sub, st.Dim)), width, L(P("  ")), L(P("  ")))...)
+	out := []Line{{}, L(P("  "), Sp(title, &st.Bold))}
+	out = append(out, Wrap(L(Sp(sub, &st.Dim)), width, L(P("  ")), L(P("  ")))...)
 	out = append(out, Line{})
 	if p.query == "" {
-		out = append(out, L(P("  "), S("Type to search", st.Dim)))
+		out = append(out, L(P("  "), Sp("Type to search", &st.Dim)))
 	} else {
-		out = append(out, L(P("  "), S(tailWidth(p.query, width-2), st.Plain)))
+		out = append(out, L(P("  "), Sp(tailWidth(p.query, width-2), &st.Plain)))
 	}
 	out = append(out, Line{})
 
@@ -213,10 +213,10 @@ func (p *surfacePicker) Lines(width int, preview Line, st *Styles) []Line {
 	}
 	p.scroll = max(0, min(p.scroll, max(0, len(rows)-msVisible)))
 	if len(rows) == 0 {
-		out = append(out, L(P("  "), S("no matches", st.Dim)))
+		out = append(out, L(P("  "), Sp("no matches", &st.Dim)))
 	}
 	if p.scroll > 0 {
-		out = append(out, L(S("↑", st.Dim)))
+		out = append(out, L(Sp("↑", &st.Dim)))
 	}
 	for vi := p.scroll; vi < len(rows) && vi < p.scroll+msVisible; vi++ {
 		r := rows[vi]
@@ -242,18 +242,18 @@ func (p *surfacePicker) Lines(width int, preview Line, st *Styles) []Line {
 		for _, s := range nameCol {
 			l = append(l, S(s.Text, nameSt))
 		}
-		l = append(l, P(strings.Repeat(" ", pad+2)), S(desc, st.Dim))
+		l = append(l, P(strings.Repeat(" ", pad+2)), Sp(desc, &st.Dim))
 		out = append(out, l.Truncate(width))
 		if r < 0 {
-			out = append(out, L(P("  "), S(strings.Repeat("─", 23), st.Dim)))
+			out = append(out, L(P("  "), Sp(strings.Repeat("─", 23), &st.Dim)))
 		}
 	}
 	if p.scroll+msVisible < len(rows) {
-		out = append(out, L(S("↓", st.Dim)))
+		out = append(out, L(Sp("↓", &st.Dim)))
 	}
 	if len(preview) > 0 {
 		out = append(out, append(L(P("  ")), preview...).Truncate(width))
 	}
-	out = append(out, L(P("  "), S("space toggle · ←/→ reorder · enter save · esc cancel", st.Dim)).Truncate(width))
+	out = append(out, L(P("  "), Sp("space toggle · ←/→ reorder · enter save · esc cancel", &st.Dim)).Truncate(width))
 	return out
 }

@@ -256,30 +256,30 @@ func (v *hooksBrowser) Lines(width int, st *Styles) []Line {
 	ind := func(l Line) Line { return append(L(P("  ")), l...) }
 	var head, rows, after []Line
 	var footer Line
-	key := func(s string) Span { return S(s, st.Plain) }
-	hint := func(s string) Span { return S(s, st.Dim) }
+	key := func(s string) Span { return Sp(s, &st.Plain) }
+	hint := func(s string) Span { return Sp(s, &st.Dim) }
 	if v.event == "" {
-		head = []Line{L(S("Hooks", st.Bold))}
-		head = append(head, Wrap(L(S("Lifecycle hooks from config and enabled plugins.", st.Dim)), inner, nil, nil)...)
+		head = []Line{L(Sp("Hooks", &st.Bold))}
+		head = append(head, Wrap(L(Sp("Lifecycle hooks from config and enabled plugins.", &st.Dim)), inner, nil, nil)...)
 		head = append(head, Line{})
 		total := v.reviewCount("")
 		if msg := reviewNeededMsg(total); msg != "" {
-			head = append(head, Wrap(L(S("⚠ "+msg, st.Yellow)), inner, nil, nil)...)
+			head = append(head, Wrap(L(Sp("⚠ "+msg, &st.Yellow)), inner, nil, nil)...)
 			head = append(head, Line{})
 		}
 		if len(v.list.Warnings) > 0 || len(v.list.Errors) > 0 {
-			head = append(head, L(S("Issues", st.Bold)))
+			head = append(head, L(Sp("Issues", &st.Bold)))
 			for _, w := range v.list.Warnings {
 				head = append(head, Wrap(L(P("⚠ "+sanitizeLine(w))), inner, nil, L(P("  ")))...)
 			}
 			for _, e := range v.list.Errors {
-				head = append(head, Wrap(L(S("■ "+sanitizeLine(tildePath(e.Path))+": "+sanitizeLine(e.Message), st.Red)), inner, nil, L(P("  ")))...)
+				head = append(head, Wrap(L(Sp("■ "+sanitizeLine(tildePath(e.Path))+": "+sanitizeLine(e.Message), &st.Red)), inner, nil, L(P("  ")))...)
 			}
 			head = append(head, Line{})
 		}
 		showReview := total > 0
 		if inner < 72 {
-			head = append(head, L(S("Event               Active/Installed", st.Dim)))
+			head = append(head, L(Sp("Event               Active/Installed", &st.Dim)))
 		} else {
 			h := fmt.Sprintf("%-*s%-*s%-*s", hookEventCol, "Event", hookCountCol, "Installed", hookCountCol, "Active")
 			if showReview {
@@ -302,9 +302,9 @@ func (v *hooksBrowser) Lines(width int, st *Styles) []Line {
 				}
 			}
 			selected := i == v.sel
-			prefix := S("  ", st.Plain)
+			prefix := Sp("  ", &st.Plain)
 			if selected {
-				prefix = S("› ", st.AccentB)
+				prefix = Sp("› ", &st.AccentB)
 			}
 			var l Line
 			if inner < 72 {
@@ -323,13 +323,13 @@ func (v *hooksBrowser) Lines(width int, st *Styles) []Line {
 			} else {
 				cnt := func(n int, s lipgloss.Style) Span { return S(fmt.Sprintf("%-*d", hookCountCol, n), s) }
 				if selected {
-					l = L(prefix, S(fmt.Sprintf("%-*s", hookEventCol, e), st.AccentB), cnt(installed, st.AccentB), cnt(active, st.AccentB))
+					l = L(prefix, Sp(fmt.Sprintf("%-*s", hookEventCol, e), &st.AccentB), cnt(installed, st.AccentB), cnt(active, st.AccentB))
 					if showReview {
 						l = append(l, cnt(review, st.AccentB))
 					}
-					l = append(l, S(hookEventDescriptions[e], st.AccentB))
+					l = append(l, Sp(hookEventDescriptions[e], &st.AccentB))
 				} else {
-					l = L(prefix, S(fmt.Sprintf("%-*s", hookEventCol, e), st.Plain), cnt(installed, st.Dim), cnt(active, st.Dim))
+					l = L(prefix, Sp(fmt.Sprintf("%-*s", hookEventCol, e), &st.Plain), cnt(installed, st.Dim), cnt(active, st.Dim))
 					if showReview {
 						rs := st.Dim
 						if review > 0 {
@@ -337,7 +337,7 @@ func (v *hooksBrowser) Lines(width int, st *Styles) []Line {
 						}
 						l = append(l, cnt(review, rs))
 					}
-					l = append(l, S(hookEventDescriptions[e], st.Dim))
+					l = append(l, Sp(hookEventDescriptions[e], &st.Dim))
 				}
 			}
 			rows = append(rows, l.Truncate(width))
@@ -348,11 +348,11 @@ func (v *hooksBrowser) Lines(width int, st *Styles) []Line {
 			footer = L(key("enter"), hint(" details · "), key("esc"), hint(" close"))
 		}
 	} else {
-		head = []Line{L(S(v.event+" hooks", st.Bold))}
+		head = []Line{L(Sp(v.event+" hooks", &st.Bold))}
 		if msg := reviewNeededMsg(v.reviewCount(v.event)); msg != "" {
-			head = append(head, Wrap(L(S(msg, st.Yellow)), inner, nil, nil)...)
+			head = append(head, Wrap(L(Sp(msg, &st.Yellow)), inner, nil, nil)...)
 		} else {
-			head = append(head, Wrap(L(S("Turn hooks on or off. Your changes are saved automatically.", st.Dim)), inner, nil, nil)...)
+			head = append(head, Wrap(L(Sp("Turn hooks on or off. Your changes are saved automatically.", &st.Dim)), inner, nil, nil)...)
 		}
 		hs := v.handlers(v.event)
 		idxW := max(2, len(fmt.Sprint(len(hs))))
@@ -417,7 +417,7 @@ func (v *hooksBrowser) Lines(width int, st *Styles) []Line {
 		out = append(out, ind(l).Truncate(width))
 	}
 	if len(rows) == 0 {
-		out = append(out, L(S("  No hooks installed for this event.", st.Dim)), Line{})
+		out = append(out, L(Sp("  No hooks installed for this event.", &st.Dim)), Line{})
 	} else {
 		vis, above, below := v.window(rows)
 		out = append(out, scrollMark(above, "↑", st))
@@ -431,7 +431,7 @@ func (v *hooksBrowser) Lines(width int, st *Styles) []Line {
 
 func scrollMark(on bool, arrow string, st *Styles) Line {
 	if on {
-		return L(S(arrow, st.Accent))
+		return L(Sp(arrow, &st.Accent))
 	}
 	return Line{}
 }
@@ -442,14 +442,14 @@ func (v *hooksBrowser) detailLines(h protocol.HookInfo, width int, st *Styles) [
 		first := L(P(label + strings.Repeat(" ", lw-strw(label))))
 		var out []Line
 		for _, part := range strings.Split(sanitize(value), "\n") {
-			wrapped := Wrap(L(S(part, st.Dim)), width, first, L(P(strings.Repeat(" ", lw))))
+			wrapped := Wrap(L(Sp(part, &st.Dim)), width, first, L(P(strings.Repeat(" ", lw))))
 			first = L(P(strings.Repeat(" ", lw)))
 			out = append(out, wrapped...)
 		}
 		if maxLines > 0 && len(out) > maxLines {
 			out = out[:maxLines]
 			last := out[maxLines-1]
-			out[maxLines-1] = append(last.Truncate(width-1), S("…", st.Dim))
+			out[maxLines-1] = append(last.Truncate(width-1), Sp("…", &st.Dim))
 		}
 		return out
 	}
@@ -656,7 +656,7 @@ func (m *model) hookActivityLines(w int) []Line {
 	}
 	r, n := utf8.DecodeRuneInString(s)
 	s = string(unicode.ToUpper(r)) + s[n:]
-	return []Line{{}, L(S("• ", m.st.Dim)).Append(m.st.Shimmer(s)...).Truncate(w)}
+	return []Line{{}, L(Sp("• ", &m.st.Dim)).Append(m.st.Shimmer(s)...).Truncate(w)}
 }
 
 // hookCell is a finished hook run with something to show.
@@ -688,7 +688,7 @@ func (c hookCell) Lines(width int, st *Styles) []Line {
 		}
 	}
 	if c.status == protocol.HookRunCompleted && warn != nil {
-		body(L(S("↳ Hook · ", st.Dim)), warn.Text, st.Plain)
+		body(L(Sp("↳ Hook · ", &st.Dim)), warn.Text, st.Plain)
 	} else {
 		header, bullet := "Hook completed", st.GreenB
 		switch c.status {

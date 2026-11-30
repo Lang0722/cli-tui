@@ -28,7 +28,54 @@ type liveOutput struct {
 	completed  int      // completed lines in total
 	curLine    abbrevLine
 	hasCur     bool
+
+	rows outputRows // transcript rows of lines (while within the budget)
 }
+
+// outputRows caches the transcript (full) rendering of completed lines:
+// while a command runs, each Ctrl+T frame wraps only the lines that came
+// since the last one rather than all of them.
+type outputRows struct {
+	width int
+	st    *Styles
+	rows  []Line // rows of lines[:len(ends)], prefixed
+	ends  []int  // ends[i]: the rows of lines[:i+1]
+}
+
+// transcriptRows is outputLines(o.view(), width, st, failed, outputFull).
+func (o *liveOutput) transcriptRows(width int, st *Styles, failed bool) []Line {
+	v := o.view()
+	n := shownOutput(v)
+	if o.truncated || n == 0 {
+		return outputLines(v, width, st, failed, outputFull)
+	}
+	c := &o.rows
+	if c.width != width || c.st != st {
+		*c = outputRows{width: width, st: st}
+	}
+	k := min(n, len(o.lines))
+	for i := len(c.ends); i < k; i++ {
+		for _, r := range wrapOutput(sanitize(o.lines[i]), width, st) {
+			c.rows = append(c.rows, outputRow(len(c.rows) == 0, r, st))
+		}
+		c.ends = append(c.ends, len(c.rows))
+	}
+	var rows []Line
+	if k > 0 {
+		e := c.ends[k-1]
+		rows = c.rows[:e:e] // appending below copies
+	}
+	if n > k { // the partial last line
+		l, _ := v.at(n - 1)
+		for _, r := range wrapOutput(sanitize(l), width, st) {
+			rows = append(rows, outputRow(len(rows) == 0, r, st))
+		}
+	}
+	return rows
+}
+
+// dropRows frees the transcript rows cache.
+func (o *liveOutput) dropRows() { o.rows = outputRows{} }
 
 func (o *liveOutput) Len() int { return o.size }
 
@@ -58,6 +105,7 @@ func (o *liveOutput) push(chunk string) {
 			}
 		}
 		o.truncated = true
+		o.dropRows()
 		lines, cur := o.lines, o.cur.String()
 		o.lines, o.cur = nil, strings.Builder{}
 		for _, l := range lines {

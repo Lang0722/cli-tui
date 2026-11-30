@@ -121,7 +121,7 @@ func fileRows(ch protocol.FileChange) (rows []diffRow, add, del int) {
 }
 
 func counts(st *Styles, add, del int) Line {
-	return L(S("(", st.Dim), S(fmt.Sprintf("+%d", add), st.Green), P(" "), S(fmt.Sprintf("-%d", del), st.Red), S(")", st.Dim))
+	return L(Sp("(", &st.Dim), Sp(fmt.Sprintf("+%d", add), &st.Green), P(" "), Sp(fmt.Sprintf("-%d", del), &st.Red), Sp(")", &st.Dim))
 }
 
 // renderPatch renders a Codex-style patch summary:
@@ -164,9 +164,9 @@ func renderPatch(changes map[string]protocol.FileChange, cwd, verb string, width
 
 	var out []Line
 	fileLabel := func(f file) Line {
-		l := L(S(f.path, st.Plain))
+		l := L(Sp(f.path, &st.Plain))
 		if f.movedFrom != "" {
-			l = L(S(f.movedFrom, st.Plain), S(" → ", st.Dim), S(f.path, st.Plain))
+			l = L(Sp(f.movedFrom, &st.Plain), Sp(" → ", &st.Dim), Sp(f.path, &st.Plain))
 		}
 		return append(append(l, P(" ")), counts(st, f.add, f.del)...)
 	}
@@ -184,9 +184,9 @@ func renderPatch(changes map[string]protocol.FileChange, cwd, verb string, width
 		// Long paths wrap under the verb rather than overflow the row.
 		// The verb is part of the text, not the prefix, so a narrow
 		// terminal wraps it instead of overflowing.
-		out = append(out, Wrap(append(L(S(v+" ", st.Bold)), fileLabel(files[0])...), width, L(bullet, P(" ")), L(P("  ")))...)
+		out = append(out, Wrap(append(L(Sp(v+" ", &st.Bold)), fileLabel(files[0])...), width, L(bullet, P(" ")), L(P("  ")))...)
 	} else {
-		head := L(S(verb+" ", st.Bold), S(fmt.Sprintf("%d files ", len(files)), st.Plain))
+		head := L(Sp(verb+" ", &st.Bold), Sp(fmt.Sprintf("%d files ", len(files)), &st.Plain))
 		out = append(out, Wrap(append(head, counts(st, tadd, tdel)...), width, L(bullet, P(" ")), L(P("  ")))...)
 	}
 
@@ -201,7 +201,7 @@ func renderPatch(changes map[string]protocol.FileChange, cwd, verb string, width
 			if i > 0 {
 				out = append(out, Line{})
 			}
-			out = append(out, Wrap(fileLabel(f), width, L(S("  └ ", st.Dim)), L(P("    ")))...)
+			out = append(out, Wrap(fileLabel(f), width, L(Sp("  └ ", &st.Dim)), L(P("    ")))...)
 			indent = "    "
 		}
 		lexer := lexerFor("", f.path)
@@ -211,13 +211,13 @@ func renderPatch(changes map[string]protocol.FileChange, cwd, verb string, width
 				for _, g := range files[i+1:] {
 					remaining += len(g.rows)
 				}
-				out = append(out, L(P(indent), S(fmt.Sprintf("… +%d lines", remaining), st.Dim)))
+				out = append(out, L(P(indent), Sp(fmt.Sprintf("… +%d lines", remaining), &st.Dim)))
 				return out
 			}
 			budget--
 			if r.kind == 0 {
 				// Codex puts the hunk gap marker in the sign column.
-				out = append(out, L(P(indent), S(strings.Repeat(" ", numW+1)+"⋮", st.Dim)))
+				out = append(out, L(P(indent), Sp(strings.Repeat(" ", numW+1)+"⋮", &st.Dim)))
 				continue
 			}
 			num := fmt.Sprintf("%*d ", numW, r.num)
@@ -238,9 +238,9 @@ func diffLine(r diffRow, num, indent string, numW int, lexer chroma.Lexer, width
 	tinted := st.diffTint && r.kind != ' '
 	switch r.kind {
 	case '+':
-		sign, tint = S("+", st.Green), st.DiffAdd
+		sign, tint = Sp("+", &st.Green), st.DiffAdd
 	case '-':
-		sign, tint = S("-", st.Red), st.DiffDel
+		sign, tint = Sp("-", &st.Red), st.DiffDel
 	default:
 		sign = P(" ")
 	}
@@ -248,13 +248,13 @@ func diffLine(r diffRow, num, indent string, numW int, lexer chroma.Lexer, width
 	case st.diffTint:
 		body = highlightLines(r.text, lexer, true, st)[0]
 	case r.kind == '+':
-		body = L(S(r.text, st.Green))
+		body = L(Sp(r.text, &st.Green))
 	case r.kind == '-':
-		body = L(S(r.text, st.Red))
+		body = L(Sp(r.text, &st.Red))
 	default:
-		body = L(S(r.text, st.Plain))
+		body = L(Sp(r.text, &st.Plain))
 	}
-	first := L(P(indent), S(num, st.Dim), sign)
+	first := L(P(indent), Sp(num, &st.Dim), sign)
 	rest := L(P(indent + strings.Repeat(" ", numW+2)))
 	rows := WrapChars(body, width, first, rest) // Codex hard-wraps diff lines
 	if tinted {
@@ -273,7 +273,7 @@ type patchCell struct {
 }
 
 func (c patchCell) Lines(width int, st *Styles) []Line {
-	return renderPatch(c.changes, c.cwd, "Edited", width, st, 0, S("•", st.Plain))
+	return renderPatch(c.changes, c.cwd, "Edited", width, st, 0, Sp("•", &st.Plain))
 }
 
 // patchFailedCell is Codex' "✘ Failed to apply patch" record.
@@ -284,6 +284,6 @@ func (c patchFailedCell) Lines(width int, st *Styles) []Line {
 	if msg == "" {
 		msg = "(error details unavailable)"
 	}
-	out := Wrap(L(S("Failed to apply patch", st.Red)), width, L(S("✘ ", st.RedB)), L(P("  ")))
+	out := Wrap(L(Sp("Failed to apply patch", &st.Red)), width, L(Sp("✘ ", &st.RedB)), L(P("  ")))
 	return append(out, outputLines(outLinesOf(strings.Split(msg, "\n")), width, st, true, outputPreview)...)
 }

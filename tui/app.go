@@ -343,6 +343,9 @@ type convo struct {
 	// edits counts changes to committed other than appends (a corrected
 	// answer, a rewind): the pager re-renders when it changes.
 	edits int
+	// transcript is the Ctrl+T pager's rendering of committed (pager.go).
+	transcript pagerCache
+	reasonView reasonView // and of the reasoning in progress
 
 	// tokens
 	hookRuns []*hookRun // hooks running (hooks.go)
@@ -365,7 +368,8 @@ func newConvo(thread string) *convo {
 // and released when the pager closes.
 func (m *model) openPager() {
 	m.pager = newTranscriptPager(func() []Cell { return m.committed }, m.liveTranscript, m.st)
-	m.pager.version = func() any { return pagerVersion{m.convo, m.convo.edits} }
+	m.pager.version = func() any { return pagerVersion{m.convo, m.convo.edits, m.st.version()} }
+	m.pager.store = func() *pagerCache { return &m.convo.transcript }
 	m.out.hold(holdPager, true)
 }
 
@@ -387,7 +391,13 @@ func (m *model) liveTranscript(width int) []Line {
 		if len(out) > 0 {
 			out = append(out, Line{})
 		}
-		out = append(out, reasoningCell{body}.Lines(width, m.st)...)
+		// Frames between reasoning deltas (scrolling, other events)
+		// reuse the rendering.
+		r := &m.reasonView
+		if v := m.st.version(); r.body != body || r.width != width || r.ver != v {
+			*r = reasonView{body, width, v, reasoningCell{body}.Lines(width, m.st)}
+		}
+		out = append(out, r.lines...)
 	}
 	if tail := m.streamAll(); m.stream.active && len(tail) > 0 {
 		if len(out) > 0 {
@@ -398,8 +408,17 @@ func (m *model) liveTranscript(width int) []Line {
 	return out
 }
 
+// reasonView is the last transcript rendering of the reasoning body.
+type reasonView struct {
+	body  string
+	width int
+	ver   stylesVersion
+	lines []Line
+}
+
 func (m *model) closePager() {
 	m.pager = nil
+	m.reasonView = reasonView{}
 	m.out.hold(holdPager, false)
 }
 
@@ -660,7 +679,7 @@ func (m *model) segmentRows(src string, first bool) []Line {
 func (m *model) wrapSegment(md []mdLine, first bool) []Line {
 	lead := L(P("  "))
 	if first {
-		lead = L(S("• ", m.st.Plain))
+		lead = L(Sp("• ", &m.st.Plain))
 	}
 	return wrapMarkdown(md, m.width, lead, L(P("  ")))
 }
@@ -2143,7 +2162,7 @@ func (m *model) submitComposer() tea.Cmd {
 	if m.freeformID != "" {
 		answer := strings.TrimSpace(m.composer.Submit())
 		m.submit(protocol.SelectionResponse{ID: m.freeformID, Index: -1, Text: answer, ThreadID: m.freeformThread})
-		m.commit(textCell{bullet: S("•", m.st.Dim), body: L(S(m.freeformTitle+": ", m.st.Dim), S(answer, m.st.Plain))})
+		m.commit(textCell{bullet: Sp("•", &m.st.Dim), body: L(Sp(m.freeformTitle+": ", &m.st.Dim), Sp(answer, &m.st.Plain))})
 		m.freeformID = ""
 		return nil
 	}
@@ -2399,9 +2418,9 @@ type statusRows struct {
 }
 
 func (c statusRows) Lines(width int, st *Styles) []Line {
-	out := []Line{L(S("• ", st.Plain), S(sanitizeLine(c.title), st.Bold))}
+	out := []Line{L(Sp("• ", &st.Plain), Sp(sanitizeLine(c.title), &st.Bold))}
 	for _, r := range c.rows {
-		out = append(out, Wrap(L(P(r[1])), width, L(S(fmt.Sprintf("  %-14s", r[0]), st.Dim)), L(P(strings.Repeat(" ", 16))))...)
+		out = append(out, Wrap(L(P(r[1])), width, L(Sp(fmt.Sprintf("  %-14s", r[0]), &st.Dim)), L(P(strings.Repeat(" ", 16))))...)
 	}
 	return out
 }
@@ -2581,7 +2600,7 @@ func (m *model) inlineView() tea.View {
 	queued := m.queuedLines(w)
 	if modal := len(m.approvals) > 0 || len(m.elicits) > 0 || len(m.selections) > 0; modal && len(queued) > 3 {
 		// An open approval/question needs the room more than the preview.
-		queued = append(queued[:2], L(P("  "), S(fmt.Sprintf("↳ … %d queued", len(m.queued)), st.Dim)))
+		queued = append(queued[:2], L(P("  "), Sp(fmt.Sprintf("↳ … %d queued", len(m.queued)), &st.Dim)))
 	}
 	bottom = append(bottom, queued...)
 	if len(m.approvals) > 0 {
@@ -2615,7 +2634,7 @@ func (m *model) inlineView() tea.View {
 		if m.awaitingResume {
 			what = "Loading session"
 		}
-		bottom = append(bottom, Line{}, L(S("• ", st.Dim)).Append(st.Shimmer(what)...))
+		bottom = append(bottom, Line{}, L(Sp("• ", &st.Dim)).Append(st.Shimmer(what)...))
 	} else if m.forking() {
 		bottom = append(bottom, m.lineagePendingLines()...)
 	} else {
@@ -2632,7 +2651,7 @@ func (m *model) inlineView() tea.View {
 		}
 		if m.freeformID != "" {
 			placeholder = "Type your answer (esc to skip)"
-			bottom = append(bottom[:len(bottom)-1], L(P("  "), S(m.freeformTitle, st.Bold)), Line{}.Fill(w, band))
+			bottom = append(bottom[:len(bottom)-1], L(P("  "), Sp(m.freeformTitle, &st.Bold)), Line{}.Fill(w, band))
 		}
 		rows, crow, ccol := m.composer.Render(w, st, placeholder, true)
 		var below []Line
@@ -2729,28 +2748,28 @@ func (m *model) statusLines(w int) []Line {
 	if h := m.mcpStartupHeader(); h != "" {
 		header = h // Codex: startup owns the header while servers start
 	}
-	l := L(S("• ", st.Dim))
+	l := L(Sp("• ", &st.Dim))
 	l = append(l, st.Shimmer(header)...)
 	if m.running {
-		l = append(l, S(" ("+fmtElapsed(time.Since(m.turnStart))+" • ", st.Dim), S("esc", st.Dim.Bold(true)), S(" to interrupt)", st.Dim))
+		l = append(l, Sp(" ("+fmtElapsed(time.Since(m.turnStart))+" • ", &st.Dim), S("esc", st.Dim.Bold(true)), Sp(" to interrupt)", &st.Dim))
 	} else {
-		l = append(l, S(" ("+fmtElapsed(time.Since(m.mcp.since))+")", st.Dim))
+		l = append(l, Sp(" ("+fmtElapsed(time.Since(m.mcp.since))+")", &st.Dim))
 	}
 	if s := m.terminalsSummary(); s != "" {
 		// Codex: the background terminal count goes after the interrupt
 		// hint while the status row shows (the footer row otherwise).
-		l = append(l, S(" · "+s, st.Dim))
+		l = append(l, Sp(" · "+s, &st.Dim))
 	}
 	if h := m.hookStatus(); h != "" {
-		l = append(l, S(" · "+h, st.Dim)) // Codex appends the running hook's message
+		l = append(l, Sp(" · "+h, &st.Dim)) // Codex appends the running hook's message
 	}
 	out := []Line{{}, l.Truncate(w)}
 	switch {
 	case m.statusDetail == "":
 	case m.statusDetailOneLine:
-		out = append(out, L(S("  └ ", st.Dim), S(sanitizeLine(m.statusDetail), st.Dim)).Truncate(w))
+		out = append(out, L(Sp("  └ ", &st.Dim), Sp(sanitizeLine(m.statusDetail), &st.Dim)).Truncate(w))
 	default:
-		out = append(out, Wrap(L(S(sanitize(m.statusDetail), st.Dim)), w, L(S("  └ ", st.Dim)), L(P("    ")))...)
+		out = append(out, Wrap(L(Sp(sanitize(m.statusDetail), &st.Dim)), w, L(Sp("  └ ", &st.Dim)), L(P("    ")))...)
 	}
 	return out
 }
@@ -2761,7 +2780,7 @@ func (m *model) queuedLines(w int) []Line {
 		return nil
 	}
 	st := m.st
-	out := []Line{{}, L(S("• ", st.Dim), S("Queued follow-up inputs", st.Plain))}
+	out := []Line{{}, L(Sp("• ", &st.Dim), Sp("Queued follow-up inputs", &st.Plain))}
 	for _, q := range m.queued {
 		text := sanitize(q.text)
 		if len(q.images) > 0 {
@@ -2772,17 +2791,17 @@ func (m *model) queuedLines(w int) []Line {
 		for i, l := range strings.Split(text, "\n") {
 			f := L(P("    "))
 			if i == 0 {
-				f = L(S("  ↳ ", st.Dim))
+				f = L(Sp("  ↳ ", &st.Dim))
 			}
 			rows = append(rows, Wrap(L(S(l, st.Dim.Italic(true))), w, f, L(P("    ")))...)
 		}
 		if len(rows) > 3 {
-			rows = append(rows[:3], L(P("    "), S("…", st.Dim)))
+			rows = append(rows[:3], L(P("    "), Sp("…", &st.Dim)))
 		}
 		out = append(out, rows...)
 	}
 	if k := m.keys.primary("chat.edit_queued_message"); k != "" {
-		out = append(out, L(P("    "), S(k, st.Bold), S(" edit last queued message", st.Dim)).Truncate(w))
+		out = append(out, L(P("    "), Sp(k, &st.Bold), Sp(" edit last queued message", &st.Dim)).Truncate(w))
 	}
 	return out
 }
@@ -2794,20 +2813,20 @@ func (m *model) setKeymap(km *keymap) {
 
 func (m *model) footerLine(w int, showContext bool) Line {
 	st := m.st
-	k := func(s string) Span { return S(s, st.Bold) }
-	d := func(s string) Span { return S(s, st.Dim) }
+	k := func(s string) Span { return Sp(s, &st.Bold) }
+	d := func(s string) Span { return Sp(s, &st.Dim) }
 	var left Line
 	switch {
 	case m.composer.search != nil:
 		q := m.composer.search.query
-		left = L(P("  "), d("reverse-i-search: "), S(q, st.Accent), P("  "), k("enter"), d(" accept · "), k("esc"), d(" cancel"))
+		left = L(P("  "), d("reverse-i-search: "), Sp(q, &st.Accent), P("  "), k("enter"), d(" accept · "), k("esc"), d(" cancel"))
 		if q != "" && m.composer.search.idx < 0 {
 			left = append(left, d(" · no match"))
 		}
 	case time.Now().Before(m.hintUntil):
 		left = L(P("  "), d(m.hint))
 	case m.composer.shell:
-		left = L(P("  "), S("Shell mode", st.Accent), d(" · "), k("esc"), d(" to exit"))
+		left = L(P("  "), Sp("Shell mode", &st.Accent), d(" · "), k("esc"), d(" to exit"))
 	case (m.running || m.mcpHolding()) && !m.composer.Empty():
 		if q := m.keys.primary("composer.queue"); q != "" {
 			left = L(P("  "), k(q), d(" to queue message"))
@@ -2823,7 +2842,7 @@ func (m *model) footerLine(w int, showContext bool) Line {
 		left = L(P("  "), d(m.footerAgentLabel()))
 	case m.composer.Empty() && m.backgroundNeeds() > 0:
 		// Another session waits on an approval or a question.
-		left = L(P("  "), S(backgroundNeedsLabel(m.backgroundNeeds()), st.Yellow))
+		left = L(P("  "), Sp(backgroundNeedsLabel(m.backgroundNeeds()), &st.Yellow))
 		if m.centerAvailable() {
 			left = append(left, d(" · "), k("←"), d(" to view"))
 		}
@@ -2894,9 +2913,9 @@ func (m *model) shortcutLines(w int) []Line {
 		{"Session", [][2]string{{km.primary("composer.queue"), tab}, {km.primary("chat.edit_queued_message"), "Edit queued message"}, {km.primary("chat.interrupt_turn"), "Interrupt"}, {"⌃c", ctrlc}, {km.primary("global.copy"), "Copy last response"}, {km.primary("global.clear_terminal"), "Clear screen"}, {"⌃z", "Suspend"}, {"⌥← / ⌥→", "Subagents (empty prompt)"}}},
 		{"Transcript", [][2]string{{km.primary("global.open_transcript"), "Open transcript"}, {km.primary("pager.find"), "Find (in transcript)"}, {"pgup / pgdn", "Scroll"}, {"home / end", "Top / latest"}}},
 	}
-	out := []Line{{}, L(P("  "), S("Keyboard shortcuts", st.Bold)), {}}
+	out := []Line{{}, L(P("  "), Sp("Keyboard shortcuts", &st.Bold)), {}}
 	out = append(out, shortcutColumns(groups, w, "  ", st)...)
-	out = append(out, Line{}, L(P("  "), S("/keymap", st.Accent), S(" customize shortcuts", st.Dim)))
+	out = append(out, Line{}, L(P("  "), Sp("/keymap", &st.Accent), Sp(" customize shortcuts", &st.Dim)))
 	return out
 }
 
@@ -2914,10 +2933,10 @@ func shortcutColumns(groups []shortcutGroup, w int, indent string, st *Styles) [
 		for _, it := range g.items {
 			kw = max(kw, strw(it[0]))
 		}
-		out := []Line{L(S(g.title, st.Bold))}
+		out := []Line{L(Sp(g.title, &st.Bold))}
 		for _, it := range g.items {
 			if it[0] != "" {
-				out = append(out, L(S(it[0], st.Accent), P(strings.Repeat(" ", kw-strw(it[0])+2)), S(it[1], st.Dim)))
+				out = append(out, L(Sp(it[0], &st.Accent), P(strings.Repeat(" ", kw-strw(it[0])+2)), Sp(it[1], &st.Dim)))
 			}
 		}
 		return out

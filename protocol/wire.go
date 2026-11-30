@@ -33,11 +33,11 @@ func init() {
 		PlanUpdate{}, TokenCount{}, BackgroundEvent{}, Warning{}, Error{},
 		StreamError{}, ShutdownComplete{}, SessionList{}, SessionTitle{}, UserMessage{}, SelectionRequest{},
 		ThreadStarted{}, ThreadClosed{}, CollabToolCall{}, SubAgentActivity{}, SessionUpdated{}, SlashCommands{}, SkillsList{}, HooksList{}, HookStarted{}, HookCompleted{}, TaskList{}, TaskUpdated{},
-		McpServerList{}, McpStartupUpdate{}, ElicitationRequest{},
+		McpServerList{}, McpStartupUpdate{}, ElicitationRequest{}, TerminalInteraction{},
 	} {
 		eventTypes[m.eventType()] = reflect.TypeOf(m)
 	}
-	for _, o := range []Op{UserInput{}, Interrupt{}, ExecApproval{}, PatchApproval{}, SlashCommand{}, Shutdown{}, ListSessions{}, ResumeSession{}, ShellCommand{}, SelectionResponse{}, Rewind{}, ListSkills{}, SetSkillEnabled{}, ChangeDirectory{}, ForkSession{}, ListHooks{}, SetHookEnabled{}, TrustHooks{}, ListTasks{}, ListMcpServers{}, ResolveElicitation{}} {
+	for _, o := range []Op{UserInput{}, Interrupt{}, ExecApproval{}, PatchApproval{}, SlashCommand{}, Shutdown{}, ListSessions{}, ResumeSession{}, ShellCommand{}, SelectionResponse{}, Rewind{}, ListSkills{}, SetSkillEnabled{}, ChangeDirectory{}, ForkSession{}, ListHooks{}, SetHookEnabled{}, TrustHooks{}, ListTasks{}, ListMcpServers{}, ResolveElicitation{}, CleanBackgroundTerminals{}, TerminateBackgroundTerminal{}} {
 		opTypes[o.opType()] = reflect.TypeOf(o)
 	}
 }

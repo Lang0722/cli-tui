@@ -75,8 +75,9 @@ func (t *turn) run(text string) {
 	defer close(t.done)
 	t.emit(protocol.TaskStarted{ContextWindow: contextWindow, StartedAt: time.Now()})
 	lower := strings.ToLower(text)
-	var ok bool
+	handled, ok := t.terminalCommand(text) // exec / poll / write: one tool call
 	switch {
+	case handled:
 	case len(t.skills) > 0:
 		ok = t.skillDemo(text)
 	case strings.Contains(lower, "error"):
@@ -85,6 +86,10 @@ func (t *turn) run(text string) {
 		}
 	case containsAny(lower, "mcp"):
 		ok = t.mcpTurn(text)
+	case containsAny(lower, "background", "dev server"):
+		ok = t.backgroundDemo()
+	case containsAny(lower, "check", "status", "poll") && t.b.hasTerminals(t.l):
+		ok = t.checkTerminals()
 	case containsAny(lower, "subagent", "agents", "helpers"):
 		ok = t.agentsDemo()
 	case containsAny(lower, "delegate", "reviewer"):
@@ -108,6 +113,18 @@ func (t *turn) run(text string) {
 	default:
 		ok = t.chat(text)
 	}
+	t.finish(ok)
+}
+
+// shell is a standalone "!" command's turn.
+func (t *turn) shell(command string) {
+	defer close(t.done)
+	t.emit(protocol.TaskStarted{ContextWindow: contextWindow, StartedAt: time.Now()})
+	t.b.runShell(t.l, command)
+	t.finish(t.ctx.Err() == nil)
+}
+
+func (t *turn) finish(ok bool) {
 	// The final event goes out while the turn still owns the session, so
 	// no new turn's TaskStarted can overtake it. Input the UI sends in
 	// response to it (e.g. a queued message) is queued meanwhile and
@@ -152,6 +169,7 @@ const tryList = "- **chat** about anything: I answer with markdown\n" +
 	"- `!ls` runs a shell command (\"You ran\"); `/model` opens a picker\n" +
 	"- **Esc Esc** to rewind to an earlier prompt, **Ctrl+T** for the transcript\n" +
 	"- say **demo** (or *fix*, *edit*): explore files, propose a patch, ask to run tests\n" +
+	"- say **background** (or *dev server*): real commands that keep running after the turn; then **check** on them; `/ps`, `/stop`\n" +
 	"- say **mcp**: real MCP servers: a docs search, then the tracker files an issue (approval, then its form); `mcp call server.tool {json}` runs any tool; `/mcp` lists them\n" +
 	"- say **error** to see an error\n" +
 	"- `/resume` to switch to a saved conversation, `/new` to start over\n" +

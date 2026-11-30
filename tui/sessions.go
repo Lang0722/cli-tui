@@ -60,7 +60,8 @@ func (m *model) dropLive() {
 	c.active, c.deferred, c.queued, c.hookRuns = nil, nil, nil, nil
 	c.execByID, c.toolByID, c.ended = map[string]*execCall{}, map[string]*toolCell{}, nil
 	c.running, c.hadTools, c.turnHasAgent, c.statusHidden = false, false, false, false
-	c.statusHeader, c.statusDetail = "", ""
+	c.statusHeader, c.statusDetail, c.statusDetailOneLine = "", "", false
+	c.terminals, c.wait = nil, nil
 	c.reasoning.Reset()
 	c.reasonParts, c.interrupted, c.sent = nil, nil, nil
 	m.freeformID, m.freeformThread = "", ""

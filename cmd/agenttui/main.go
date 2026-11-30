@@ -46,7 +46,7 @@ func main() {
 	showReasoning := fs.Bool("show-reasoning", false, "print reasoning summaries into the transcript")
 	steer := fs.Bool("steer", false, "send input typed while a turn runs immediately instead of queueing it")
 	notify := fs.Bool("notify", true, "bell + OSC 777 notification when a turn ends while unfocused")
-	logPath := fs.String("log", "", "file for the -- backend's stderr, or the mock's MCP server logs (default: discard)")
+	logPath := fs.String("log", "", "file for the -- backend's stderr, or the mock's logs: MCP servers, and what its model sees of background terminals (default: discard)")
 	sessionsDir := fs.String("sessions", mock.DefaultDir(), "mock backend: directory with saved sessions")
 	resetDemo := fs.Bool("reset-demo", false, "mock backend: delete saved sessions and restore the demo history")
 	noReflow := fs.Bool("no-reflow", false, "don't clear and re-emit the transcript when the terminal width changes")
@@ -114,7 +114,7 @@ func main() {
 			}
 		}
 		// MCP servers: config.toml's [mcp_servers], or the demo ones.
-		b, err := mock.NewWithOptions(*sessionsDir, mock.Options{McpServers: cfg.McpServers, McpLog: logw})
+		b, err := mock.NewWithOptions(*sessionsDir, mock.Options{McpServers: cfg.McpServers, McpLog: logw, Log: logw})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)

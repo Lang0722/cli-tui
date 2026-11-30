@@ -314,17 +314,20 @@ type convo struct {
 	turnStart    time.Time
 	statusHeader string
 	statusDetail string
-	reasoning    strings.Builder // the reasoning section being streamed
-	reasonParts  []string        // its earlier sections (one cell, as in Codex)
-	stream       streamState
-	active       []Cell
-	execByID     map[string]*execCall
-	ended        map[string]bool // exec calls ended this turn (a repeated end is dropped)
-	toolByID     map[string]*toolCell
-	hadTools     bool
-	queued       []pendingInput
-	turnHasAgent bool   // an agent message was committed this turn
-	deferred     []Cell // commits held while an answer streams
+	// statusDetailOneLine cuts the detail row to one line (Codex
+	// details_max_lines 1: the command polled).
+	statusDetailOneLine bool
+	reasoning           strings.Builder // the reasoning section being streamed
+	reasonParts         []string        // its earlier sections (one cell, as in Codex)
+	stream              streamState
+	active              []Cell
+	execByID            map[string]*execCall
+	ended               map[string]bool // exec calls ended this turn (a repeated end is dropped)
+	toolByID            map[string]*toolCell
+	hadTools            bool
+	queued              []pendingInput
+	turnHasAgent        bool   // an agent message was committed this turn
+	deferred            []Cell // commits held while an answer streams
 	// statusHidden: assistant output replaced the status row (Codex keeps
 	// it hidden until new work starts, so the turn's end doesn't shrink
 	// the bottom pane).
@@ -336,6 +339,10 @@ type convo struct {
 
 	// tokens
 	hookRuns []*hookRun // hooks running (hooks.go)
+
+	// background terminals (terminals.go)
+	terminals []*bgTerminal
+	wait      *waitStreak
 
 	tokensUsed, contextWindow int64
 	inputTokens, outputTokens int64
@@ -578,22 +585,41 @@ func (m *model) commit(cells ...Cell) {
 			m.lastHeader, m.sessionStart = &h, len(m.committed)
 		}
 		m.committed = append(m.committed, c)
-		if t, ok := c.(interface{ transcriptOnly() bool }); ok && t.transcriptOnly() && !m.opts.ShowReasoning {
+		if !m.inScrollback(c) {
 			continue // visible in the Ctrl+T transcript only
 		}
 		m.printLines(c.Lines(m.width, m.st), true)
 	}
 }
 
+// inScrollback reports whether a committed cell is printed: reasoning
+// only with Options.ShowReasoning, terminal interactions never (both are
+// in the Ctrl+T transcript).
+func (m *model) inScrollback(c Cell) bool {
+	if t, ok := c.(interface{ transcriptOnly() bool }); ok && t.transcriptOnly() && !m.opts.ShowReasoning {
+		return false
+	}
+	if t, ok := c.(interface{ detailOnly() bool }); ok && t.detailOnly() {
+		return false
+	}
+	return true
+}
+
 // flushActive commits finished active cells from the front. A trailing
 // exploring group stays live (so further reads can merge) unless force.
+// force also commits a cell whose only unfinished commands are background
+// terminals, as "Started" (their exits add cells of their own).
 func (m *model) flushActive(force bool) {
 	for len(m.active) > 0 {
 		c := m.active[0]
 		switch x := c.(type) {
 		case *execCell:
 			if !x.finished() {
-				return
+				if !force || !x.backgroundOnly() {
+					return
+				}
+				c = x.freeze()
+				break
 			}
 			if x.exploring() && len(m.active) == 1 && !force {
 				return
@@ -1298,7 +1324,7 @@ func (m *model) handleEvent(ev protocol.Event) tea.Cmd {
 		if at := e.StartedAt; !at.IsZero() && at.Before(m.turnStart) && m.turnStart.Sub(at) < 24*time.Hour {
 			m.turnStart = at // a running turn rebuilt after switching back to it
 		}
-		m.statusHeader, m.statusDetail, m.hadTools = "Working", "", false
+		m.statusHeader, m.statusDetail, m.statusDetailOneLine, m.hadTools = "Working", "", false, false
 		if e.ContextWindow > 0 {
 			m.contextWindow = e.ContextWindow
 		}
@@ -1333,11 +1359,21 @@ func (m *model) handleEvent(ev protocol.Event) tea.Cmd {
 			cwd = m.cwd
 		}
 		parsed = m.skills.annotateSkillReads(parsed, cwd)
-		call := &execCall{id: e.CallID, command: e.Command, parsed: parsed, started: time.Now(), user: e.Source == "user_shell"}
+		call := &execCall{id: e.CallID, command: e.Command, parsed: parsed, started: time.Now(), user: e.Source == "user_shell",
+			bg: isBackground(e.Source), processID: e.ProcessID}
 		if old := m.execByID[e.CallID]; old != nil && !old.done {
 			old.done, old.exit = true, 130 // a reused id: the first call's end can't come
 		}
 		m.execByID[e.CallID] = call
+		if call.bg && !m.replaying {
+			m.trackTerminal(e)
+			if !m.running {
+				// Codex: outside a turn a begin only counts the terminal;
+				// its exit prints its cell.
+				call.committed = true
+				break
+			}
+		}
 		if n := len(m.active); n > 0 && call.isExploring() {
 			if x, ok := m.active[n-1].(*execCell); ok && x.exploring() {
 				x.calls = append(x.calls, call)
@@ -1350,7 +1386,22 @@ func (m *model) handleEvent(ev protocol.Event) tea.Cmd {
 		if c := m.execByID[e.CallID]; c != nil {
 			c.output.push(e.Chunk)
 		}
+		m.terminalOutput(e.CallID, e.Chunk)
 	case protocol.ExecCommandEnd:
+		command := e.Command
+		if isBackground(e.Source) && !m.replaying { // the restored list is current
+			if m.wait != nil && m.wait.processID == e.ProcessID {
+				m.flushWait()
+			}
+			key := e.ProcessID
+			if key == "" {
+				key = e.CallID
+			}
+			if t := m.terminal(key); t != nil && len(command) == 0 {
+				command = []string{t.command}
+			}
+			m.untrackTerminal(e.CallID, e.ProcessID)
+		}
 		c := m.execByID[e.CallID]
 		if c == nil && m.ended[e.CallID] {
 			break // a repeated end: the call is already shown
@@ -1360,8 +1411,15 @@ func (m *model) handleEvent(ev protocol.Event) tea.Cmd {
 		}
 		m.ended[e.CallID] = true
 		if c == nil { // end without begin: synthesize
-			c = &execCall{id: e.CallID, parsed: []protocol.ParsedCommand{{Kind: protocol.CmdUnknown}}}
-			m.active = append(m.active, &execCell{calls: []*execCall{c}})
+			c = &execCall{id: e.CallID, command: command, parsed: []protocol.ParsedCommand{{Kind: protocol.CmdUnknown}}, user: e.Source == protocol.SourceUserShell}
+			if isBackground(e.Source) {
+				c.committed = true // its own cell, like a late exit, shown as run
+			} else {
+				if len(command) > 0 {
+					c.parsed = parseCommand(command)
+				}
+				m.active = append(m.active, &execCell{calls: []*execCall{c}})
+			}
 		}
 		delete(m.execByID, e.CallID)
 		c.done, c.exit = true, e.ExitCode
@@ -1372,7 +1430,17 @@ func (m *model) handleEvent(ev protocol.Event) tea.Cmd {
 			c.output.push(e.Stdout)
 			c.output.push(e.Stderr)
 		}
+		if c.committed {
+			// A background terminal whose cell was committed while it ran
+			// (or never shown): its exit is a cell of its own (Codex
+			// CompleteBackgroundCommand). While an answer streams it is
+			// held until the answer is done (commit).
+			m.commit(&execCell{calls: []*execCall{c}})
+			break
+		}
 		m.flushActive(false)
+	case protocol.TerminalInteraction:
+		m.onTerminalInteraction(e)
 	case protocol.ToolCallBegin:
 		m.finalizeStream("")
 		m.hadTools = true
@@ -1455,7 +1523,7 @@ func (m *model) handleEvent(ev protocol.Event) tea.Cmd {
 		m.flushActive(true)
 		m.commit(errorCell(m.st, e.Message))
 	case protocol.StreamError:
-		m.statusDetail = e.Message
+		m.statusDetail, m.statusDetailOneLine = e.Message, false
 	case protocol.TaskComplete:
 		return tea.Batch(m.endTurn(false, e.LastAgentMessage), m.refreshGit())
 	case protocol.TurnAborted:
@@ -1498,6 +1566,7 @@ func (m *model) endTurn(aborted bool, last string) tea.Cmd {
 		} else if last != "" && !m.turnHasAgent {
 			m.finalizeStream(last)
 		}
+		m.flushWait()
 		// A call whose end never came (a dropped event) would otherwise
 		// hold every later cell out of scrollback for the whole session.
 		m.abortActive()
@@ -1517,7 +1586,7 @@ func (m *model) endTurn(aborted bool, last string) tea.Cmd {
 	m.running = false
 	m.turnHasAgent = false
 	m.interrupted = nil
-	m.statusDetail = ""
+	m.statusDetail, m.statusDetailOneLine = "", false
 	if aborted && len(m.queued) > 0 {
 		// Restore queued input (with its images) into the composer for
 		// editing, ahead of what was being typed.
@@ -2254,6 +2323,10 @@ func (m *model) runCommand(name, args string) tea.Cmd {
 		m.skillsMenu()
 	case "pwd":
 		m.commit(infoCell(m.st, "Current working directory: "+tildePath(m.cwd)))
+	case "ps":
+		m.commit(m.psOutput())
+	case "stop", "clean":
+		m.stopTerminals()
 	case "cd":
 		return m.changeDirectory(args)
 	case "fork":
@@ -2479,6 +2552,8 @@ func (m *model) View() tea.View {
 	// transcript (a one-line partial answer keeps "Working").
 	if m.running && !m.statusHidden && !(m.stream.active && m.stream.emitted > 0) || !m.running && m.mcpStartupHeader() != "" {
 		bottom = append(bottom, m.statusLines(w)...)
+	} else {
+		bottom = append(bottom, m.terminalsFooter(w)...)
 	}
 	bottom = append(bottom, m.hookActivityLines(w)...)
 	queued := m.queuedLines(w)
@@ -2639,11 +2714,20 @@ func (m *model) statusLines(w int) []Line {
 	} else {
 		l = append(l, S(" ("+fmtElapsed(time.Since(m.mcp.since))+")", st.Dim))
 	}
+	if s := m.terminalsSummary(); s != "" {
+		// Codex: the background terminal count goes after the interrupt
+		// hint while the status row shows (the footer row otherwise).
+		l = append(l, S(" · "+s, st.Dim))
+	}
 	if h := m.hookStatus(); h != "" {
 		l = append(l, S(" · "+h, st.Dim)) // Codex appends the running hook's message
 	}
 	out := []Line{{}, l.Truncate(w)}
-	if m.statusDetail != "" {
+	switch {
+	case m.statusDetail == "":
+	case m.statusDetailOneLine:
+		out = append(out, L(S("  └ ", st.Dim), S(sanitizeLine(m.statusDetail), st.Dim)).Truncate(w))
+	default:
 		out = append(out, Wrap(L(S(sanitize(m.statusDetail), st.Dim)), w, L(S("  └ ", st.Dim)), L(P("    ")))...)
 	}
 	return out

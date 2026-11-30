@@ -78,7 +78,10 @@ and you keep chatting. The built-in mock agent reacts to keywords:
 | `mcp` | real MCP servers: `docs` runs its read-only `search` tool, then `tracker.create_issue` asks for approval (allow once, for the session, always, or cancel) and, while it runs, the tracker server asks for an issue form (text, choice and yes/no fields) and files it |
 | `mcp call docs.search {"query":"ctx"}`, `mcp read docs://go/std` | call any MCP tool (JSON arguments) or read a resource |
 | `error` | an error event |
-| `!ls -la` | a real shell command you run ("You ran") |
+| `background` / `dev server` | background terminals: a dev server that keeps running and a test run that finishes after the turn (its `• Ran` cell then appears by itself); see the footer, `/ps` and `/stop` |
+| `check` / `poll` (with terminals running) | the agent polls them (`Waiting for background terminal`) and reports which are still running |
+| `exec [tty] [yield=MS] cmd`, `poll ID [yield=MS]`, `write ID text` | call the agent's `exec_command` / `write_stdin` tools directly (`write 1234 hello\n`, `write 1234 \x03`); the reply is the tool result the model sees |
+| `!ls -la` | a real shell command you run ("You ran"); outside a turn it is a turn of its own, so Esc stops it |
 | `$` | the skill popup; pick one (e.g. `$repo-scout map the code`) and the agent reads its `SKILL.md` and follows it |
 | `/model`, `/approvals` | backend-driven pickers |
 
@@ -149,9 +152,11 @@ stdout → {"id":"1","msg":{"type":"agent_message_delta","delta":"Sure"}}
 | op | sent when |
 |---|---|
 | `user_input{text,images?,skills?}` | Enter, or a queued message when the turn ends. Images come from Ctrl+V / Alt+V or a pasted image path. `skills` lists the enabled skills mentioned as `$name` in the text: `[{name,path}]`. |
-| `interrupt` | Esc or Ctrl+C while running; reply with `turn_aborted` |
+| `interrupt` | Esc or Ctrl+C while running; reply with `turn_aborted`. Background terminals keep running. |
 | `exec_approval` / `patch_approval{call_id,decision}` | answers an approval. `decision` is one of `approved`, `approved_for_session`, `approved_for_prefix` (exec only, with `prefix`: the request's `proposed_prefix`), `denied`, `abort`. |
-| `shell_command{command}` | `!cmd` shell mode; run it and report it with `exec_command_*` and `source:"user_shell"` |
+| `shell_command{command}` | `!cmd` shell mode; run it and report it with `exec_command_*` and `source:"user_shell"`. Outside a turn, frame it with `task_started` … `task_complete` (Codex runs it as a turn of its own, which `interrupt` aborts: end it with exit code -1 and `command aborted by user`). |
+| `clean_background_terminals` | `/stop` (alias `/clean`): kill every background terminal of the session; their `exec_command_end` events follow. See [Background terminals](#background-terminals). |
+| `terminate_background_terminal{process_id}` | kill one background terminal; its `exec_command_end` follows |
 | `selection_response{id,index,text?}` | answers a `selection_request`; `index` -1 means cancelled or answered with `text` |
 | `rewind{user_message_index}` | Esc Esc then Enter: drop that user message (0-based) and everything after it |
 | `slash_command{name,args}` | backend slash commands: the built-in `/new`, `/model`, `/approvals`, `/compact`, `/init`, `/review`, and any the backend advertised with `slash_commands` |
@@ -180,13 +185,14 @@ began), which the elapsed time counts from.
 
 | event | renders as |
 |---|---|
-| `session_configured` | the header box. Set `resumed:true` when answering a resume, and `title` to name the conversation. Optional `permissions` (e.g. `workspace-write`) and `approval_mode` (e.g. `on-request`) show in `/status` and the status line. `initial_messages` replays a saved conversation: a list of event `msg` objects, e.g. `{"type":"user_message","message":"hi","images":["/tmp/a.png"]}` then `{"type":"agent_message","message":"…"}`, exec, patch, plan and tool events. |
+| `session_configured` | the header box. Set `resumed:true` when answering a resume, and `title` to name the conversation. `background_terminals:[{process_id,call_id,command,cwd?,os_pid?,recent_output?}]` lists the session's running background terminals. Optional `permissions` (e.g. `workspace-write`) and `approval_mode` (e.g. `on-request`) show in `/status` and the status line. `initial_messages` replays a saved conversation: a list of event `msg` objects, e.g. `{"type":"user_message","message":"hi","images":["/tmp/a.png"]}` then `{"type":"agent_message","message":"…"}`, exec, patch, plan and tool events. |
 | `session_updated{model?,reasoning_effort?,cwd?,permissions?,approval_mode?}` | a mid-session settings change (after `/model`, `/approvals`, …): prints `Model changed to …` / `Permissions updated to …` and updates the header, `/status` and the status line. Omitted fields keep their value. |
 | `slash_commands{commands:[{name,description,available_during_task}]}` | adds backend commands to the `/` popup (each advertisement replaces the last). Names that clash with a built-in are ignored. |
 | `session_title{title}` | renames the conversation (status line and window title `thread-name`) |
 | `agent_message_delta` / `agent_message` | `• …` markdown streamed into scrollback line by line. Tables are held back until complete; dropped deltas are repaired from the final message. If another event (a command, a tool call) cuts the stream off first, a late `agent_message` with the same text is not printed again; one that extends it corrects the message where it first appeared. |
 | `agent_reasoning_delta` / `agent_reasoning` / `agent_reasoning_section_break` | the latest `**title**` becomes the status header; the text goes to the Ctrl+T transcript as one gray italic cell per reasoning block (sections joined, the leading title dropped, as in Codex) |
-| `exec_command_begin` / `output_delta` / `end` | `• Running` → `• Ran cmd`, with the first and last 5 output lines around `… +N lines (⌃t to view transcript)`. Reads, lists and searches merge into `• Explored`, with `(exit N)` on failures. |
+| `exec_command_begin` / `output_delta` / `end` | `• Running` → `• Ran cmd`, with the first and last 5 output lines around `… +N lines (⌃t to view transcript)`. Reads, lists and searches merge into `• Explored`, with `(exit N)` on failures. `source` is `user_shell` for `!` commands and `unified_exec_startup` for background terminals, which also carry `process_id` (begin and end); `end` may repeat `command`. |
+| `terminal_interaction{call_id,process_id,stdin}` | the agent polled (`stdin` empty) or wrote to a background terminal: `Waiting for background terminal` with the command under the status row; `• Waited for background terminal` / `↳ Interacted with background terminal` in the Ctrl+T transcript only |
 | `exec_approval_request` / `apply_patch_approval_request` | numbered approval modal; Ctrl+A shows the full command or diff. An exec request may carry `proposed_prefix` (e.g. `["go","test"]`) to offer "don't ask again for commands that start with `go test`"; without it the option is "don't ask again for this command in this session". |
 | `patch_apply_begin` / `end` | `• Edited path (+a -d)` with a line-numbered, tinted, syntax-highlighted diff; `✘ Failed to apply patch` on failure |
 | `tool_call_begin` / `end` | `• Calling` / `• Called server.tool(args)` / `• Failed` |
@@ -284,14 +290,14 @@ the overlay shows ⇧enter or ⌃j accordingly.
 
 Local slash commands: `/status`, `/diff` (opens a pager), `/transcript`,
 `/resume`, `/copy`, `/export [file]`, `/clear`, `/cd [path]`, `/pwd`, `/fork [name]`,
-`/mention`, `/skills`, `/hooks`, `/agents`, `/statusline`, `/title`, `/keymap`, `/subagents`, `/quit`. The other built-in
+`/mention`, `/skills`, `/hooks`, `/agents`, `/statusline`, `/title`, `/keymap`, `/ps`, `/stop` (`/clean`), `/subagents`, `/quit`. The other built-in
 commands, and the ones the backend advertises, are sent as `slash_command`.
 An unknown `/name` is not sent: like Codex it prints
 `Unrecognized command '/name'` and keeps the draft (paths such as
 `/usr/bin/x` and text starting with a space are sent as prompts).
 While a task runs, `/model`, `/approvals`, `/diff`, `/status`, `/copy`,
 `/pwd`, `/mention`, `/skills`, `/hooks`, `/agents`, `/transcript`, `/statusline`, `/title`,
-`/subagents` and `/quit` still work; the rest wait for the turn to end.
+`/ps`, `/stop`, `/subagents` and `/quit` still work; the rest wait for the turn to end.
 
 ## Skills
 
@@ -416,12 +422,41 @@ annotated `readOnlyHint: true`; "Always allow" is kept in
 wording: ``MCP client for `x` timed out after 10 seconds. Add or adjust
 `startup_timeout_sec` …``, ``The `x` MCP server is not logged in.``
 
+## Background terminals
+
+The agent's shell tool can leave commands running: Codex's *unified exec*.
+`backend/unifiedexec` is a complete implementation for a Go backend (the
+mock uses it); `protocol/terminals.go` documents the events.
+
+- **The tools.** `exec_command{cmd,workdir?,tty?,yield_time_ms?,max_output_tokens?}`
+  starts `bash -lc cmd` and waits up to `yield_time_ms` (default 10 s,
+  250 ms to 30 s). A command that finishes returns its output and
+  `Process exited with code N`; one that is still running returns
+  `Process running with session ID N` and keeps running, through the end of
+  the turn and through interrupts. `write_stdin{session_id,chars?,yield_time_ms?}`
+  types into it (with `tty:true`) or, with `chars` empty, polls it (5 s to
+  300 s, returning early when it exits). Output is capped at 1 MiB (head and
+  tail) and truncated to `max_output_tokens` (10 000) for the model.
+- **How the model learns that one finished.** Codex pulls: nothing is added
+  to the conversation when a process exits; the model sees the exit when it
+  polls. Before each model request the backend can add a
+  `<command_sessions>` message listing the sessions (`4821: running`,
+  `5310: exited; poll to collect`); the mock always does (see its `-log`).
+  A backend that would rather push can use `unifiedexec.Config.OnExit`.
+- **In the UI.** The footer counts them, `1 background terminal running ·
+  /ps to view · /stop to close` (after the status row while a turn runs).
+  A command's cell runs like any other; once something else is committed
+  after it, it is committed as `• Started cmd`, and its exit, whenever it
+  comes, prints `• Ran cmd` with the output. `/ps` lists them with their
+  last 3 lines of output; `/stop` (or `/clean`) kills them all. `/cd` is
+  refused while any run.
+
 ## Directories, forks and hooks
 
 `/cd [path]` (default `~`) changes the session's working directory. The
 path is resolved against the current directory and checked first
 (`Cannot access directory …`, `Not a directory: …`); it needs an idle main
-session with nothing queued. The backend's answer redraws the conversation,
+session with nothing queued and no background terminals. The backend's answer redraws the conversation,
 then `• Working directory changed to: ~/dir`.
 
 `/fork [name]` continues the conversation in a copy. While the backend
@@ -706,6 +741,10 @@ snapshots.
   (including the remembered answers), and the approval fallback.
 - **Hooks:** the `/hooks` browser (enable, trust, details) and hook run
   rows and cells.
+- **Background terminals:** the footer count, "Started" cells and late
+  "Ran" cells, `Waiting for background terminal`, the wait and interaction
+  transcript cells, `/ps`, `/stop` (`/clean`), and the reference
+  `backend/unifiedexec` (exec_command, write_stdin, `<command_sessions>`).
 - **Subagents:** collab and activity rows, per-thread transcripts,
   `/subagents`, Alt+←/→, cross-thread approvals, parent-owned threads,
   the running-agents feed.
@@ -783,13 +822,14 @@ go test ./...
 ## Layout
 
 ```
-protocol/        backend contract + JSONL codec (protocol.go, sessions.go, interaction.go, skills.go, lineage.go, hooks.go, tasks.go, mcp.go, wire.go)
+protocol/        backend contract + JSONL codec (protocol.go, sessions.go, interaction.go, skills.go, lineage.go, hooks.go, tasks.go, mcp.go, terminals.go, wire.go)
 config/          settings file (TOML)
-backend/mock     scripted demo agent: sessions, demo history, pickers, rewind, skills, /cd, /fork, hooks, tasks, MCP servers, real "!" commands
+backend/mock     scripted demo agent: sessions, demo history, pickers, rewind, skills, /cd, /fork, hooks, tasks, MCP servers, background terminals, real "!" commands
+backend/unifiedexec  Codex's unified exec: exec_command / write_stdin tools, background processes (PTY or pipes), output limits, <command_sessions>
 backend/mcpconn  [mcp_servers] config, stdio and HTTP transports and error reasons for the official MCP Go SDK
 backend/stdio    subprocess adapter (any language)
 tui/             the UI (app, cells, exec, diff, markdown, highlight, composer, popups,
-                 approval, interaction, pager, printer, resume, surfaces, keymap, agents, skills, lineage, hooks, center, mcp)
+                 approval, interaction, pager, printer, resume, surfaces, keymap, agents, skills, lineage, hooks, center, mcp, terminals)
 cmd/agenttui     entry point
 e2e/             end-to-end tests: the real binary in tmux, driven by keystrokes
 examples/        echo_agent.py reference backend, mcp_server.py stdio MCP server

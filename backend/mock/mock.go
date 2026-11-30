@@ -10,6 +10,7 @@ package mock
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -42,6 +43,7 @@ type Backend struct {
 	saveErr bool                // a save failure was already reported
 	hooks   []protocol.HookInfo // /hooks (hooks.go)
 	mcp     mcpState            // MCP servers (mcp.go)
+	log     io.Writer           // Options.Log
 	answers map[string]answerWait
 
 	// sessions are the loaded sessions (live.go); attached is the one the
@@ -86,6 +88,7 @@ func NewWithOptions(dir string, opts Options) (*Backend, error) {
 		access:   1,
 		opWake:   make(chan struct{}, 1),
 		hooks:    demoHooks(),
+		log:      opts.Log,
 	}
 	if err := b.initMcp(opts); err != nil {
 		return nil, err
@@ -294,7 +297,22 @@ func (b *Backend) handle(op protocol.Op) {
 			b.notice(protocol.Error{Message: "Cannot run in session " + op.SessionID + ": " + err.Error()})
 			return
 		}
-		go b.runShell(l, op.Command)
+		b.mu.Lock()
+		if l.cancel != nil {
+			b.mu.Unlock()
+			go b.runShell(l, op.Command) // part of the running turn
+			return
+		}
+		// Codex runs a "!" command outside a turn as a turn of its own
+		// (UserShellCommandMode::StandaloneTurn): the UI shows it as
+		// working, and interrupting it aborts that turn.
+		ctx, cancel := context.WithCancel(context.Background())
+		l.cancel = cancel
+		b.turn.Add(1)
+		t := &turn{b: b, l: l, ctx: ctx, done: make(chan struct{})}
+		l.active = t
+		b.mu.Unlock()
+		go t.shell(op.Command)
 	case protocol.SelectionResponse:
 		b.mu.Lock()
 		w := b.answers[op.ID]
@@ -339,7 +357,11 @@ func (b *Backend) handle(op protocol.Op) {
 		}
 		b.mu.Lock()
 		if l.cancel != nil {
-			l.cancel()
+			l.cancel() // and the "!" commands that run in the turn
+		} else {
+			for _, stop := range l.shellStops {
+				stop()
+			}
 		}
 		b.mu.Unlock()
 	case protocol.ExecApproval:
@@ -396,8 +418,13 @@ func (b *Backend) handle(op protocol.Op) {
 		}
 	case protocol.SlashCommand:
 		b.slash(op)
+	case protocol.CleanBackgroundTerminals:
+		b.cleanTerminals(op.SessionID)
+	case protocol.TerminateBackgroundTerminal:
+		b.terminateTerminal(op.SessionID, op.ProcessID)
 	case protocol.Shutdown:
 		b.closeMcp()
+		b.closeTerminals()
 		b.notice(protocol.ShutdownComplete{})
 	}
 }
@@ -419,17 +446,34 @@ func (b *Backend) attachedAs(id, what string) *live {
 // commands. It runs bash -lc in the session directory in its own session
 // (no controlling terminal, so it can't steal the TUI's keyboard or draw
 // over it), streams output, and is killed with its whole process group
-// after 60 s. Events go to the session the command started in.
+// after an hour. Events go to the session the command started in.
+//
+// Started while a turn runs, the command belongs to it (Codex's
+// auxiliary command): interrupting the turn kills it. An interrupt while
+// no turn runs kills the session's "!" commands. Either way it ends with exit code -1 and
+// "command aborted by user".
 func (b *Backend) runShell(l *live, command string) {
+	id := fmt.Sprintf("sh-%d", time.Now().UnixNano())
 	b.mu.Lock()
 	cwd := l.f.Meta.Cwd // /cd changes it from the op loop
 	if cwd == "" {
 		cwd = b.cwd
 	}
+	parent := context.Background()
+	if l.active != nil {
+		parent = l.active.ctx
+	}
+	ctx, cancel := context.WithCancel(parent)
+	l.shellStops[id] = cancel // an interrupt while no turn runs stops it
 	b.mu.Unlock()
-	id := fmt.Sprintf("sh-%d", time.Now().UnixNano())
+	defer func() {
+		cancel()
+		b.mu.Lock()
+		delete(l.shellStops, id)
+		b.mu.Unlock()
+	}()
 	argv := []string{"bash", "-lc", command}
-	b.send(l, "", protocol.ExecCommandBegin{CallID: id, Command: argv, Cwd: cwd, Source: "user_shell"})
+	b.send(l, "", protocol.ExecCommandBegin{CallID: id, Command: argv, Cwd: cwd, Source: protocol.SourceUserShell})
 	start := time.Now()
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = cwd
@@ -440,29 +484,51 @@ func (b *Backend) runShell(l *live, command string) {
 	}}
 	cmd.Stdout, cmd.Stderr = out, out
 	cmd.WaitDelay = time.Second // don't wait on pipes held by background children
-	code := 0
 	if err := cmd.Start(); err != nil {
-		b.send(l, "", protocol.ExecCommandEnd{CallID: id, ExitCode: 127, AggregatedOutput: err.Error()})
+		b.send(l, "", protocol.ExecCommandEnd{CallID: id, ExitCode: 127, AggregatedOutput: err.Error(), Source: protocol.SourceUserShell})
 		return
 	}
-	timer := time.AfterFunc(shellTimeout, func() {
+	var aborted, timedOut atomic.Bool
+	stop := context.AfterFunc(ctx, func() {
+		aborted.Store(true)
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		out.Write([]byte(fmt.Sprintf("\n(timed out after %s)\n", shellTimeout)))
+	})
+	timer := time.AfterFunc(shellTimeout, func() {
+		timedOut.Store(true)
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	})
 	err := cmd.Wait()
 	timer.Stop()
+	stop()
 	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // reap leftover background children
+	code := 0
 	if err != nil {
 		code = 1
 		if ee, ok := err.(*exec.ExitError); ok && ee.ExitCode() >= 0 {
 			code = ee.ExitCode()
 		}
 	}
-	b.send(l, "", protocol.ExecCommandEnd{CallID: id, ExitCode: code, AggregatedOutput: out.String(), DurationMs: time.Since(start).Milliseconds()})
+	output := out.String()
+	switch {
+	case aborted.Load():
+		code, output = -1, "command aborted by user"
+	case timedOut.Load():
+		code = 124
+		output += fmt.Sprintf("\n(timed out after %s)\n", shellTimeout)
+	}
+	dur := time.Since(start)
+	b.send(l, "", protocol.ExecCommandEnd{CallID: id, ExitCode: code, AggregatedOutput: output, DurationMs: dur.Milliseconds(), Source: protocol.SourceUserShell})
+	b.logf("[%s] the model's next request gets:\n%s", l.id(), userShellRecord(command, code, dur, output))
+}
+
+// userShellRecord is how Codex tells the model about a "!" command.
+func userShellRecord(command string, code int, dur time.Duration, output string) string {
+	return fmt.Sprintf("<user_shell_command>\n<command>\n%s\n</command>\n<result>\nExit code: %d\nDuration: %.4f seconds\nOutput:\n%s\n</result>\n</user_shell_command>",
+		command, code, dur.Seconds(), output)
 }
 
 const (
-	shellTimeout   = 60 * time.Second
+	shellTimeout   = time.Hour  // Codex's USER_SHELL_TIMEOUT_MS
 	maxShellOutput = 256 * 1024 // stored in the session; the rest is elided
 )
 

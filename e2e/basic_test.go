@@ -220,3 +220,45 @@ func TestErrorEvent(t *testing.T) {
 	s.waitFor("■ stream disconnected before completion: mock error requested")
 	s.waitIdle()
 }
+
+// Background terminals: commands that outlive the turn are committed as
+// "Started", counted in the footer, listed by /ps and stopped by /stop;
+// each exit prints a "Ran" cell when it happens.
+func TestBackgroundTerminals(t *testing.T) {
+	t.Parallel()
+	s := start(t, opts{})
+	s.submit("start the dev server in the background")
+	s.waitFor(`• Started echo "> mock-app@1.0.0 dev"`)
+	s.waitFor(`• Started echo "running 12 tests"`)
+	s.waitIdle()
+	s.waitScreen("  2 background terminals running · /ps to view · /stop to close")
+	// The tests finish on their own after the turn.
+	s.waitFor(`• Ran echo "running 12 tests"`)
+	s.waitFor("PASS (12 tests)")
+	s.waitScreen("  1 background terminal running · /ps to view · /stop to close")
+	s.submit("/ps")
+	s.waitFor("Background terminals")
+	s.waitFor(`  • echo "> mock-app@1.0.0 dev"`)
+	s.waitFor("    ↳ ")
+	s.submit("/stop")
+	s.waitFor("• Stopping all background terminals.")
+	s.waitGone("background terminal running")
+	s.waitFor(`• Ran echo "> mock-app@1.0.0 dev"`)
+	if n := s.count(`• Ran echo "> mock-app`); n != 1 {
+		t.Errorf("the server's exit printed %d times", n)
+	}
+}
+
+// A "!" command outside a turn is a turn of its own: Esc stops it.
+func TestShellCommandInterrupt(t *testing.T) {
+	t.Parallel()
+	s := start(t, opts{})
+	s.typ("!")
+	s.waitScreen("!")
+	s.submit("sleep 30")
+	s.running()
+	s.waitScreen("esc to interrupt")
+	s.keys("Escape")
+	s.waitFor("command aborted by user")
+	s.waitIdle()
+}

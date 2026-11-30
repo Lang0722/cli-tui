@@ -219,7 +219,7 @@ func (m *model) reflow(headerOnly bool) tea.Cmd {
 	}
 	var lines []Line
 	add := func(c Cell) {
-		if t, ok := c.(interface{ transcriptOnly() bool }); ok && t.transcriptOnly() && !m.opts.ShowReasoning {
+		if !m.inScrollback(c) {
 			return
 		}
 		if len(lines) > 0 {

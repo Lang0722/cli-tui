@@ -51,6 +51,10 @@ type Options struct {
 	McpServers map[string]mcpconn.ServerConfig
 	// McpLog receives MCP servers' stderr and protocol logs (nil: dropped).
 	McpLog io.Writer
+	// Log receives what the mock agent's model would see of its
+	// background terminals: tool results and <command_sessions> messages
+	// (nil: dropped).
+	Log io.Writer
 }
 
 // mcpDelay scales the demo servers' pretend work (tests shorten it).

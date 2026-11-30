@@ -174,6 +174,10 @@ type SessionConfigured struct {
 	// "Forked from" row in /status.
 	ForkedFrom      string `json:"forked_from,omitempty"`
 	ForkedFromTitle string `json:"forked_from_title,omitempty"`
+	// BackgroundTerminals are the session's running unified exec
+	// processes (terminals.go), so that a UI attaching to it (or resuming
+	// it in a backend that kept them) shows them in its footer and /ps.
+	BackgroundTerminals []BackgroundTerminal `json:"background_terminals,omitempty"`
 }
 
 // TaskStarted marks the beginning of a turn.
@@ -248,8 +252,13 @@ type ExecCommandBegin struct {
 	Cwd     string          `json:"cwd,omitempty"`
 	Parsed  []ParsedCommand `json:"parsed_cmd,omitempty"`
 	// Source is "user_shell" for ShellCommand executions (rendered "You
-	// ran" with a 50-line output preview); empty for the agent's commands.
+	// ran" with a 50-line output preview), "unified_exec_startup" for an
+	// agent command that may outlive its turn as a background terminal
+	// (see terminals.go); empty for the agent's other commands.
 	Source string `json:"source,omitempty"`
+	// ProcessID names a unified exec process (the model's session_id),
+	// with Source "unified_exec_startup".
+	ProcessID string `json:"process_id,omitempty"`
 }
 
 // ExecCommandOutputDelta streams command output.
@@ -267,6 +276,14 @@ type ExecCommandEnd struct {
 	Stdout           string `json:"stdout,omitempty"`
 	Stderr           string `json:"stderr,omitempty"`
 	DurationMs       int64  `json:"duration_ms,omitempty"`
+	// Source and ProcessID repeat the begin event's (terminals.go): an
+	// end can come after the turn that began the command, or in a session
+	// the UI attached to after the begin.
+	Source    string `json:"source,omitempty"`
+	ProcessID string `json:"process_id,omitempty"`
+	// Command repeats the begin event's, so a UI that never saw the
+	// begin can still show what ran.
+	Command []string `json:"command,omitempty"`
 }
 
 // ExecApprovalRequest asks the user to approve a command. Answer with

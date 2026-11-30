@@ -20,10 +20,19 @@ type execCall struct {
 	started time.Time
 	dur     time.Duration
 	user    bool // started by the user ("!cmd"): rendered as "You ran"
+
+	// Background terminals (terminals.go): bg is a unified exec command,
+	// which outlives its turn. committed: its cell went to scrollback
+	// while it ran (its exit gets a cell of its own). frozen: the copy
+	// in that committed cell, drawn as "Started".
+	bg        bool
+	processID string
+	committed bool
+	frozen    bool
 }
 
 func (c *execCall) isExploring() bool {
-	if len(c.parsed) == 0 || c.user {
+	if len(c.parsed) == 0 || c.user || c.frozen {
 		return false
 	}
 	for _, p := range c.parsed {
@@ -56,6 +65,33 @@ func (c *execCell) finished() bool {
 		}
 	}
 	return true
+}
+
+// backgroundOnly reports whether every unfinished command is a background
+// terminal: the cell can then be committed while they run.
+func (c *execCell) backgroundOnly() bool {
+	for _, x := range c.calls {
+		if !x.done && !x.bg {
+			return false
+		}
+	}
+	return true
+}
+
+// freeze is the cell as committed while background terminals in it run:
+// those are drawn as "Started" there for good, and are marked committed so
+// that their exits print new cells.
+func (c *execCell) freeze() *execCell {
+	out := &execCell{}
+	for _, x := range c.calls {
+		if !x.done {
+			x.committed = true
+			x = &execCall{id: x.id, command: x.command, parsed: x.parsed, started: x.started, user: x.user,
+				bg: true, processID: x.processID, frozen: true}
+		}
+		out.calls = append(out.calls, x)
+	}
+	return out
 }
 
 func (c *execCell) find(id string) *execCall {
@@ -177,6 +213,10 @@ func commandLines(x *execCall, width int, st *Styles, detail bool) []Line {
 	}
 	var head Line
 	switch {
+	case x.frozen:
+		// Codex: a background terminal's cell committed while it runs
+		// shows the command only.
+		head = L(S("• ", st.Dim), S("Started", st.Bold))
 	case !x.done:
 		bullet := S("• ", st.Dim)
 		if blinkOff() {
@@ -209,6 +249,9 @@ func commandLines(x *execCall, width int, st *Styles, detail bool) []Line {
 		cmdLines = append(cmdLines[:1+maxContinuation], L(S("  │ ", st.Dim), S(fmt.Sprintf("… +%d %s", extra, pluralWord(extra, "line")), st.Dim)))
 	}
 	out := cmdLines
+	if x.frozen {
+		return out
+	}
 
 	lines := x.output.view()
 	if !x.done && lines.total == 0 {

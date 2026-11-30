@@ -277,6 +277,7 @@ func (m *model) onSessionConfigured(e protocol.SessionConfigured) tea.Cmd {
 	m.model, m.effort, m.version, m.sessionID = sanitizeLine(e.Model), sanitizeLine(e.ReasoningEffort), sanitizeLine(e.Version), e.SessionID
 	m.forkedFrom, m.sessionReady = sanitizeLine(e.ForkedFrom), true
 	m.hookRuns = nil
+	m.restoreTerminals(e.BackgroundTerminals) // the backend's list is the truth
 	// A /cd or /fork is answered with the session as it continues.
 	defer m.lineageDone()
 	m.permissions, m.approvalMode = sanitizeLine(e.Permissions), sanitizeLine(e.ApprovalMode)
@@ -395,7 +396,7 @@ func (m *model) abortActive() {
 		switch x := c.(type) {
 		case *execCell:
 			for _, call := range x.calls {
-				if !call.done {
+				if !call.done && !call.bg { // background terminals outlive the turn
 					call.done, call.exit = true, 130
 				}
 			}
@@ -405,6 +406,12 @@ func (m *model) abortActive() {
 			}
 		}
 	}
-	m.execByID = map[string]*execCall{}
+	keep := map[string]*execCall{}
+	for id, c := range m.execByID {
+		if c.bg && !c.done {
+			keep[id] = c // its exit still comes
+		}
+	}
+	m.execByID = keep
 	m.toolByID = map[string]*toolCell{}
 }

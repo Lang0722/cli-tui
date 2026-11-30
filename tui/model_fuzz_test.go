@@ -55,7 +55,7 @@ var fuzzTexts = []string{
 	"hello", "run the tests", "/", "/agents", "/hooks", "/cd /tmp", "/cd ..", "/fork",
 	"/resume", "/skills", "/keymap", "/statusline", "/title", "/model", "/review",
 	"/diff", "/status", "/copy", "/export", "/clear", "/pwd", "/new", "/compact",
-	"/agent", "/mention", "/approvals", "/init", "/quit", "/mcp", "/mcp verbose", "$", "$sk", "@", "@READ",
+	"/agent", "/mention", "/approvals", "/init", "/quit", "/mcp", "/mcp verbose", "/ps", "/stop", "/clean", "$", "$sk", "@", "@READ",
 	"!ls", "!", "?", "line one\nline two", strings.Repeat("long words wrap ", 30),
 	"tabs\there", "wide 界界界界界界", "emoji 🙂🙂👩‍👩‍👧", "\x1b[31mred\x1b[m", "\u200bzero",
 }
@@ -97,7 +97,7 @@ func (f *fuzzer) event() (protocol.Event, string) {
 	}
 	cmd := []string{"bash", "-lc", f.pick([]string{"ls -la", "go test ./...", "cat README.md", "rg foo", "echo " + f.pick(fuzzTexts)})}
 	var e protocol.EventMsg
-	switch r.Intn(38) {
+	switch r.Intn(40) {
 	case 0:
 		e = protocol.SessionConfigured{Model: f.pick([]string{"gpt-5", "o3", ""}), Cwd: "/home/u/p", SessionID: f.id("s"), Resumed: r.Intn(4) == 0,
 			InitialMessages: []protocol.EventMsg{protocol.UserMessage{Message: "earlier"}, protocol.AgentMessage{Message: f.pick(fuzzMarkdown)}}}
@@ -122,12 +122,28 @@ func (f *fuzzer) event() (protocol.Event, string) {
 	case 12:
 		e = protocol.AgentReasoning{Text: "**Thinking** about " + f.pick(fuzzTexts)}
 	case 13:
-		e = protocol.ExecCommandBegin{CallID: f.id("c"), Command: cmd,
+		b := protocol.ExecCommandBegin{CallID: f.id("c"), Command: cmd,
 			Parsed: []protocol.ParsedCommand{{Kind: protocol.CmdRead, Name: "README.md", Cmd: "cat README.md"}}}
+		if r.Intn(3) == 0 { // a background terminal
+			b.Source, b.ProcessID, b.Parsed = protocol.SourceUnifiedExecStartup, f.id("p"), nil
+		}
+		e = b
 	case 14, 15:
 		e = protocol.ExecCommandOutputDelta{CallID: f.id("c"), Stream: "stdout", Chunk: strings.Repeat(f.pick(fuzzTexts)+"\n", 1+r.Intn(20))}
 	case 16:
-		e = protocol.ExecCommandEnd{CallID: f.id("c"), ExitCode: r.Intn(3), AggregatedOutput: strings.Repeat("out line\n", r.Intn(30)), DurationMs: int64(r.Intn(5000))}
+		end := protocol.ExecCommandEnd{CallID: f.id("c"), ExitCode: r.Intn(3), AggregatedOutput: strings.Repeat("out line\n", r.Intn(30)), DurationMs: int64(r.Intn(5000))}
+		switch r.Intn(4) {
+		case 0:
+			end.Source, end.ProcessID = protocol.SourceUnifiedExecStartup, f.id("p")
+		case 1:
+			end.Source, end.ProcessID, end.Command = protocol.SourceUnifiedExecStartup, f.id("p"), cmd
+		}
+		e = end
+	case 38:
+		e = protocol.TerminalInteraction{CallID: f.id("c"), ProcessID: f.id("p"), Stdin: f.pick([]string{"", "", "y\n", f.pick(fuzzTexts)})}
+	case 39:
+		e = protocol.SessionConfigured{Model: "gpt-5", Cwd: "/home/u/p", SessionID: f.id("s"), BackgroundTerminals: []protocol.BackgroundTerminal{
+			{ProcessID: f.id("p"), CallID: f.id("c"), Command: cmd, RecentOutput: f.pick(fuzzTexts)}}}
 	case 17:
 		e = protocol.ExecApprovalRequest{CallID: f.id("c"), Command: cmd, Reason: f.pick(fuzzTexts)}
 	case 18:

@@ -1,0 +1,244 @@
+package tui
+
+import (
+	"strings"
+	"testing"
+
+	"agenttui/protocol"
+)
+
+func bgBegin(call, pid, cmd string) protocol.ExecCommandBegin {
+	return protocol.ExecCommandBegin{CallID: call, Command: []string{"bash", "-lc", cmd}, Source: protocol.SourceUnifiedExecStartup, ProcessID: pid}
+}
+
+func bgEnd(call, pid string, code int, out string) protocol.ExecCommandEnd {
+	return protocol.ExecCommandEnd{CallID: call, ExitCode: code, AggregatedOutput: out, Source: protocol.SourceUnifiedExecStartup, ProcessID: pid}
+}
+
+// A command still running when the turn ends: its cell is committed as
+// "Started", the footer counts it, and its exit prints a "Ran" cell.
+func TestBackgroundTerminalLifecycle(t *testing.T) {
+	m, _ := agentModel()
+	ev(m, protocol.SessionConfigured{Model: "m", SessionID: "s"})
+	printedPlain(m)
+	ev(m, protocol.TaskStarted{})
+	ev(m, bgBegin("c1", "1001", "npm run dev"))
+	ev(m, protocol.ExecCommandOutputDelta{CallID: "c1", Chunk: "> dev\n\x1b[32mready\x1b[0m on :3000\n"})
+	if v := plainView(m); !strings.Contains(v, "Running npm run dev") || !strings.Contains(v, "ready on :3000") ||
+		!strings.Contains(v, "esc to interrupt) · 1 background terminal running · /ps to view · /stop to close") {
+		t.Fatalf("live view:\n%s", v)
+	}
+	ev(m, protocol.AgentMessage{Message: "The dev server is running."})
+	ev(m, protocol.TaskComplete{})
+	out := printedPlain(m)
+	if !strings.Contains(out, "• Started npm run dev") || strings.Contains(out, "ready on") || strings.Contains(out, "Ran") {
+		t.Fatalf("scrollback after the turn:\n%s", out)
+	}
+	v := plainView(m)
+	if !strings.Contains(v, "\n  1 background terminal running · /ps to view · /stop to close\n") {
+		t.Fatalf("idle footer:\n%s", v)
+	}
+
+	// Output keeps coming outside the turn: /ps shows the last lines.
+	ev(m, protocol.ExecCommandOutputDelta{CallID: "c1", Chunk: "GET / 200\nGET /a 200\nGET /b 404\nGET /c"})
+	m.runCommand("ps", "")
+	out = printedPlain(m)
+	want := "/ps\nBackground terminals\n\n  • npm run dev\n    ↳ GET /a 200\n      GET /b 404\n      GET /c"
+	if !strings.HasSuffix(strings.TrimRight(out, "\n"), want) {
+		t.Fatalf("/ps:\n%s\nwant\n%s", out, want)
+	}
+
+	// The exit, with no turn running: a cell of its own.
+	ev(m, bgEnd("c1", "1001", 1, "boom\n"))
+	out = printedPlain(m)
+	if !strings.Contains(out, "• Ran npm run dev") || !strings.Contains(out, "boom") {
+		t.Fatalf("late exit:\n%s", out)
+	}
+	if len(m.terminals) != 0 || len(m.execByID) != 0 {
+		t.Fatalf("still tracked: %v %v", m.terminals, m.execByID)
+	}
+	if v := plainView(m); strings.Contains(v, "background terminal") {
+		t.Fatalf("footer after the exit:\n%s", v)
+	}
+	m.runCommand("ps", "")
+	if out := printedPlain(m); !strings.Contains(out, "  • No background terminals running.") {
+		t.Fatalf("empty /ps:\n%s", out)
+	}
+	// The committed "Started" cell stays as it was on reflow.
+	var started int
+	for _, c := range m.committed {
+		if strings.Contains(cellsText(m, []Cell{c}), "Started npm run dev") {
+			started++
+		}
+	}
+	if started != 1 {
+		t.Fatalf("started cells %d", started)
+	}
+}
+
+// An interrupt fails ordinary commands but leaves background terminals
+// running; the next command commits the running one.
+func TestBackgroundTerminalSurvivesInterrupt(t *testing.T) {
+	m, _ := agentModel()
+	ev(m, protocol.SessionConfigured{Model: "m", SessionID: "s"})
+	ev(m, protocol.TaskStarted{})
+	ev(m, bgBegin("c1", "7", "sleep 100"))
+	ev(m, protocol.TurnAborted{Reason: "interrupted"})
+	out := printedPlain(m)
+	if !strings.Contains(out, "• Started sleep 100") || strings.Contains(out, "Ran sleep") {
+		t.Fatalf("after the interrupt:\n%s", out)
+	}
+	if len(m.terminals) != 1 || m.execByID["c1"] == nil {
+		t.Fatal("the terminal was forgotten")
+	}
+	// Next turn: a command ends while another streams its answer.
+	ev(m, protocol.TaskStarted{})
+	ev(m, protocol.AgentMessageDelta{Delta: "Checking "})
+	ev(m, bgEnd("c1", "7", 137, ""))
+	if out := printedPlain(m); strings.Contains(out, "Ran sleep") {
+		t.Fatalf("the exit cut into the streaming answer:\n%s", out)
+	}
+	ev(m, protocol.AgentMessage{Message: "Checking it."})
+	out = printedPlain(m)
+	if i, j := strings.Index(out, "Checking it."), strings.Index(out, "• Ran sleep 100"); i < 0 || j < i {
+		t.Fatalf("order:\n%s", out)
+	}
+}
+
+// A begin outside a turn only counts the terminal (Codex); /stop kills
+// them all and forgets them, and their exits still print.
+func TestStopTerminals(t *testing.T) {
+	m, be := agentModel()
+	ev(m, protocol.SessionConfigured{Model: "m", SessionID: "s", BackgroundTerminals: []protocol.BackgroundTerminal{
+		{ProcessID: "5", CallID: "c5", Command: []string{"bash", "-lc", "tail -f log"}, RecentOutput: "a\nb\nc\nd\n"},
+	}})
+	ev(m, bgBegin("c6", "6", "python -m http.server"))
+	if len(m.active) != 0 || len(m.terminals) != 2 {
+		t.Fatalf("active %d terminals %d", len(m.active), len(m.terminals))
+	}
+	m.runCommand("ps", "")
+	if out := printedPlain(m); !strings.Contains(out, "  • tail -f log\n    ↳ b\n      c\n      d\n  • python -m http.server") {
+		t.Fatalf("/ps:\n%s", out)
+	}
+	if v := plainView(m); !strings.Contains(v, "2 background terminals running") {
+		t.Fatalf("footer:\n%s", v)
+	}
+	m.runCommand("cd", "/tmp")
+	if out := printedPlain(m); !strings.Contains(out, idlePrimaryMsg) {
+		t.Fatalf("/cd allowed:\n%s", out)
+	}
+	m.runCommand("clean", "")
+	if out := printedPlain(m); !strings.Contains(out, "• Stopping all background terminals.") {
+		t.Fatalf("/stop:\n%s", out)
+	}
+	if op, ok := be.ops[len(be.ops)-1].(protocol.CleanBackgroundTerminals); !ok || op.SessionID != "s" {
+		t.Fatalf("op %#v", be.ops[len(be.ops)-1])
+	}
+	if len(m.terminals) != 0 {
+		t.Fatal("not forgotten")
+	}
+	ev(m, protocol.ExecCommandEnd{CallID: "c5", ExitCode: 137, Source: protocol.SourceUnifiedExecStartup, ProcessID: "5", Command: []string{"bash", "-lc", "tail -f log"}})
+	ev(m, bgEnd("c6", "6", 137, ""))
+	out := printedPlain(m)
+	if !strings.Contains(out, "• Ran tail -f log") || !strings.Contains(out, "• Ran python -m http.server") {
+		t.Fatalf("exits:\n%s", out)
+	}
+}
+
+// Polls show "Waiting for background terminal" with the command; the
+// transcript (not the scrollback) gets the wait and interaction cells.
+func TestTerminalInteractions(t *testing.T) {
+	m, _ := agentModel()
+	ev(m, protocol.SessionConfigured{Model: "m", SessionID: "s"})
+	ev(m, protocol.TaskStarted{})
+	ev(m, bgBegin("c1", "1", "cat"))
+	ev(m, bgBegin("c2", "2", "make test"))
+	ev(m, protocol.TerminalInteraction{CallID: "c2", ProcessID: "2"})
+	v := plainView(m)
+	if !strings.Contains(v, "Waiting for background terminal (") || !strings.Contains(v, "  └ make test") {
+		t.Fatalf("status:\n%s", v)
+	}
+	ev(m, protocol.TerminalInteraction{CallID: "c2", ProcessID: "2"}) // the same streak
+	ev(m, protocol.TerminalInteraction{CallID: "c1", ProcessID: "1", Stdin: "hello\nworld\n"})
+	ev(m, protocol.TerminalInteraction{CallID: "c1", ProcessID: "1"})
+	ev(m, protocol.TaskComplete{})
+	out := printedPlain(m)
+	if strings.Contains(out, "Waited") || strings.Contains(out, "Interacted") {
+		t.Fatalf("in scrollback:\n%s", out)
+	}
+	var tr []string
+	for _, c := range m.committed {
+		if _, ok := c.(interactionCell); ok {
+			tr = append(tr, strings.TrimSpace(sanitize(renderLines(detailLines(c, 80, m.st)))))
+		}
+	}
+	// A write to another process does not end the streak (Codex).
+	want := []string{
+		"↳ Interacted with background terminal · cat\n  └ hello\n    world",
+		"• Waited for background terminal · make test",
+		"• Waited for background terminal · cat",
+	}
+	if strings.Join(tr, "\n--\n") != strings.Join(want, "\n--\n") {
+		t.Fatalf("transcript cells:\n%s", strings.Join(tr, "\n--\n"))
+	}
+	if m.statusHeader == "Waiting for background terminal" {
+		t.Fatal("status not restored")
+	}
+	// Outside a turn interactions are ignored.
+	ev(m, protocol.TerminalInteraction{CallID: "c1", ProcessID: "1"})
+	if m.wait != nil {
+		t.Fatal("a wait outside a turn")
+	}
+}
+
+func TestPsTruncation(t *testing.T) {
+	m, _ := agentModel()
+	var procs []psProc
+	for i := 0; i < 18; i++ {
+		procs = append(procs, psProc{command: strings.Repeat("x", 90)})
+	}
+	procs[0].command = "printf 'a\nb'"
+	lines := psCell{procs: procs}.Lines(40, m.st)
+	got := sanitize(renderLines(lines))
+	if !strings.Contains(got, "  • printf 'a↵b'\n") || !strings.Contains(got, "  • xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx [...]\n") ||
+		!strings.HasSuffix(strings.TrimRight(got, "\n"), "  • ... and 2 more running") {
+		t.Fatalf("/ps:\n%s", got)
+	}
+	for _, l := range lines {
+		if l.Width() > 40 {
+			t.Fatalf("too wide: %q", l.Plain())
+		}
+	}
+}
+
+// Resuming a session whose command still runs: the history shows it as
+// "Started", the list comes from session_configured, and its exit later
+// prints the "Ran" cell.
+func TestResumeWithBackgroundTerminal(t *testing.T) {
+	m, _ := agentModel()
+	ev(m, protocol.SessionConfigured{Model: "m", SessionID: "s"})
+	ev(m, protocol.SessionConfigured{Model: "m", SessionID: "s2", Resumed: true,
+		BackgroundTerminals: []protocol.BackgroundTerminal{{ProcessID: "9", CallID: "c9", Command: []string{"bash", "-lc", "npm run dev"}}},
+		InitialMessages: []protocol.EventMsg{
+			protocol.UserMessage{Message: "start it"},
+			protocol.TaskStarted{},
+			bgBegin("c8", "8", "make build"), // an earlier command with the same id space
+			bgEnd("c8", "8", 0, "built\n"),
+			bgBegin("c9", "9", "npm run dev"),
+			protocol.TaskComplete{},
+		}})
+	out := printedPlain(m)
+	if !strings.Contains(out, "• Ran make build") || !strings.Contains(out, "• Started npm run dev") {
+		t.Fatalf("replay:\n%s", out)
+	}
+	if len(m.terminals) != 1 || m.terminals[0].key != "9" {
+		t.Fatalf("terminals %+v", m.terminals)
+	}
+	ev(m, bgEnd("c9", "9", 0, "bye\n"))
+	if out := printedPlain(m); !strings.Contains(out, "• Ran npm run dev") || !strings.Contains(out, "bye") {
+		t.Fatalf("exit:\n%s", out)
+	}
+	if len(m.terminals) != 0 {
+		t.Fatal("still listed")
+	}
+}

@@ -103,6 +103,9 @@ func Run(ctx context.Context, opts Options) error {
 	// the top of the live frame, and the frame drawn for printedMsg moves
 	// it back and shows it, so it doesn't flash above the composer.
 	insert := func(a ...any) { p.Println(hideCursor + fmt.Sprint(a...)) }
+	// Erase the screen and the scrollback (Codex clear_for_thread_switch);
+	// Bubble Tea then redraws the live frame at the top.
+	m.out.clear = func() { p.Send(tea.RawMsg{Msg: "\x1b[H\x1b[2J\x1b[3J"}); p.Send(tea.ClearScreen()) }
 	go m.out.run(insert, func() { p.Send(printedMsg{handed: m.out.handedCount()}) })
 	_, err := p.Run()
 	m.out.stop()
@@ -2323,10 +2326,9 @@ func (m *model) runCommand(name, args string) tea.Cmd {
 		// later reflow can't bring it back.
 		m.committed, m.sessionStart, m.lastHeader = nil, 0, nil
 		m.printedAny = false
-		m.out.reset()
-		m.out.hold(holdClear, true)
+		m.out.clearScreen()
 		m.submit(protocol.SlashCommand{Name: "new"})
-		return clearTerminal(m.out)
+		return nil
 	case "skills":
 		m.skillsMenu()
 	case "pwd":

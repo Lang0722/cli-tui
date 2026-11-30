@@ -300,9 +300,7 @@ func (m *model) onSessionConfigured(e protocol.SessionConfigured) tea.Cmd {
 		// resumed conversation instead of wherever the old frame was.
 		m.committed, m.sessionStart, m.lastHeader = nil, 0, nil
 		m.printedAny, m.sepPrinted = false, false
-		m.out.reset()
-		m.out.hold(holdClear, true)
-		cmd = clearTerminal(m.out)
+		m.out.clearScreen()
 	}
 	h := headerCell{m.agent, m.version, m.model, m.effort, m.cwd}
 	if e.Resumed && len(e.InitialMessages) == 0 {

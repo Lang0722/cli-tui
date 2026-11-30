@@ -237,14 +237,13 @@ func (m *model) reflow(headerOnly bool) tea.Cmd {
 		}
 	}
 	m.printedAny, m.sepPrinted = len(lines) > 0, false
-	// Queue the transcript now (so later commits stay after it) but hold
-	// output until the clear has reached the terminal.
-	m.out.reset()
-	m.out.hold(holdClear, true)
+	// The clear goes first, then the transcript (later commits stay after
+	// it): see printer.
+	m.out.clearScreen()
 	if len(lines) > 0 {
 		m.out.push(renderLines(lines))
 	}
-	return clearTerminal(m.out)
+	return nil
 }
 
 // restoreViewportMsg asks for a reflow after a screen-filling overlay closed.
@@ -280,24 +279,6 @@ const (
 	reflowHeader
 	reflowFull
 )
-
-// clearTerminal erases the whole screen and the scrollback, lets Bubble Tea
-// redraw the live frame at the top, then releases held output.
-func clearTerminal(out *printer) tea.Cmd {
-	return tea.Sequence(
-		// Let the frame that leaves the alternate screen (resume picker,
-		// pager) reach the terminal first; cleared there, the erase would
-		// hit the alt buffer and leave the main scrollback intact.
-		func() tea.Msg { time.Sleep(frameFlush); return nil },
-		tea.Raw("\x1b[H\x1b[2J\x1b[3J"),
-		func() tea.Msg { return tea.ClearScreen() },
-		func() tea.Msg {
-			time.Sleep(frameFlush)
-			out.hold(holdClear, false)
-			return nil
-		},
-	)
-}
 
 // frameFlush is long enough for a pending frame to reach the terminal.
 const frameFlush = 50 * time.Millisecond

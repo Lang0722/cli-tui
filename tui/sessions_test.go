@@ -103,7 +103,7 @@ func TestSwitchingAwayKeepsTheTaskRunning(t *testing.T) {
 	if m.running || m.stream.active || len(m.active) != 0 || len(m.execByID) != 0 {
 		t.Fatalf("s1's turn leaked into s2: running %v stream %v active %d", m.running, m.stream.active, len(m.active))
 	}
-	if m.out.held&holdClear == 0 {
+	if !m.out.clearPending() {
 		t.Error("the screen was not cleared for the other session")
 	}
 	transcript := cellsText(m, m.committed)
@@ -257,7 +257,7 @@ func TestCenterNewWhileRunning(t *testing.T) {
 	if m.running || m.stream.active || len(m.active) != 0 {
 		t.Error("old turn still on screen")
 	}
-	if m.out.held&holdClear == 0 {
+	if !m.out.clearPending() {
 		t.Error("the screen was not cleared")
 	}
 	if tr := cellsText(m, m.committed); strings.Contains(tr, "first prompt") || strings.Contains(tr, "Half an answer") {
@@ -281,7 +281,7 @@ func TestCenterNewClearsTheScreen(t *testing.T) {
 	m.Update(keyNamed("left"))
 	m.Update(key("n"))
 	evS(m, "b", "", protocol.SessionConfigured{Model: "x", Cwd: "/w", SessionID: "b"})
-	if m.out.held&holdClear == 0 {
+	if !m.out.clearPending() {
 		t.Error("the screen was not cleared")
 	}
 	if tr := cellsText(m, m.committed); strings.Contains(tr, "hello") || strings.Contains(tr, "/new") || !strings.Contains(tr, ">_ ") {

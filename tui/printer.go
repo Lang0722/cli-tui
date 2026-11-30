@@ -37,6 +37,12 @@ import (
 //     over has been inserted (handed, acknowledged by printedMsg).
 //     Closing: output resumes once the terminal has left the alt screen
 //     (inAlt, from the output stream).
+//   - Clearing the terminal (a reflow, a thread or session switch, /clear)
+//     is an item of the same stream: it goes first, before the lines queued
+//     after it, under the same rules. Sent on a timer, it could reach the
+//     terminal while the pager was open (opened right after a thread
+//     switch): the erase hit the alt buffer, the main screen kept its old
+//     content and the reprinted conversation was added under it.
 type printer struct {
 	mu      sync.Mutex
 	cond    *sync.Cond
@@ -53,9 +59,15 @@ type printer struct {
 	resumeAt   time.Time
 	releasedAt time.Time
 	inAlt      func() bool
-	// handed counts the inserts handed to the program.
+	// handed counts the inserts (and clears) handed to the program.
 	handed uint64
-	wake   chan struct{}
+	// clearing: the terminal is to be cleared before the queued lines
+	// (clearScreen); clear does it (nil: tests, no terminal). Lines wait
+	// until clearedAt+frameFlush, for the frame redrawn at the top.
+	clearing  bool
+	clear     func()
+	clearedAt time.Time
+	wake      chan struct{}
 	// rows the live frame took in the last two frames, when that changed,
 	// and the terminal size (noteFrame); a batch must fit in the rows above
 	// the frame
@@ -68,7 +80,6 @@ type holdReason uint8
 
 const (
 	holdPager  holdReason = 1 << iota // alt-screen pager is open
-	holdClear                         // the terminal is being cleared for a reflow
 	holdPicker                        // alt-screen resume picker is open
 	holdCenter                        // alt-screen agent command center is open
 
@@ -198,7 +209,7 @@ func (p *printer) run(println func(...any), printed func()) {
 	}
 	for {
 		p.mu.Lock()
-		pending := len(p.queue) > 0 && p.held == 0
+		pending := (len(p.queue) > 0 || p.clearing) && p.held == 0
 		p.mu.Unlock()
 		if !pending {
 			<-p.wake
@@ -209,14 +220,19 @@ func (p *printer) run(println func(...any), printed func()) {
 				p.mu.Unlock()
 				return
 			}
-			if p.held != 0 || len(p.queue) == 0 {
+			if p.held != 0 || len(p.queue) == 0 && !p.clearing {
 				p.busy = false
 				p.mu.Unlock()
 				flush()
 				p.cond.Broadcast()
 				break
 			}
-			wait := settle - time.Since(p.queued[0])
+			var wait time.Duration
+			if p.clearing {
+				wait = 0
+			} else {
+				wait = max(settle-time.Since(p.queued[0]), time.Until(p.clearedAt.Add(frameFlush)))
+			}
 			if p.inAlt == nil {
 				if w := time.Until(p.resumeAt); w > wait {
 					wait = w
@@ -230,6 +246,17 @@ func (p *printer) run(println func(...any), printed func()) {
 				p.mu.Unlock()
 				flush()
 				time.Sleep(wait)
+				continue
+			}
+			if p.clearing {
+				p.clearing, p.clearedAt = false, time.Now()
+				p.busy = true
+				p.handed++
+				p.mu.Unlock()
+				if p.clear != nil {
+					p.clear()
+				}
+				unsignaled = true
 				continue
 			}
 			// The first line has settled: so have the ones queued with or
@@ -283,7 +310,7 @@ func (p *printer) drained(timeout time.Duration) {
 	}()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for (len(p.queue) > 0 || p.busy) && p.held == 0 && time.Now().Before(deadline) {
+	for (len(p.queue) > 0 || p.clearing || p.busy) && p.held == 0 && time.Now().Before(deadline) {
 		p.signal()
 		p.cond.Wait()
 	}
@@ -310,6 +337,24 @@ func (p *printer) reset() {
 	p.mu.Lock()
 	p.queue, p.queued = nil, nil
 	p.mu.Unlock()
+}
+
+// clearScreen drops everything queued and has the terminal's screen and
+// scrollback erased before whatever is queued next (the transcript printed
+// again from the top).
+func (p *printer) clearScreen() {
+	p.mu.Lock()
+	p.queue, p.queued = nil, nil
+	p.clearing = true
+	p.mu.Unlock()
+	p.signal()
+}
+
+// clearPending reports whether a clear is waiting to be sent.
+func (p *printer) clearPending() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.clearing
 }
 
 // takeQueued removes and returns everything queued (for tests, which run

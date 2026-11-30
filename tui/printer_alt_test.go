@@ -83,3 +83,43 @@ func TestPagerWaitsForInsertsInFlight(t *testing.T) {
 		t.Fatalf("pager not shown after the inserts: alt=%v", v.AltScreen)
 	}
 }
+
+// A clear (thread switch, reflow) is part of the output stream: it waits
+// while the pager is open and until the terminal has left the alt screen,
+// goes before the lines queued after it, and counts as handed over.
+func TestClearWaitsForTheMainScreen(t *testing.T) {
+	p := newPrinter()
+	var mu sync.Mutex
+	inAlt := true
+	p.inAlt = func() bool { mu.Lock(); defer mu.Unlock(); return inAlt }
+	got := make(chan string, 8)
+	p.clear = func() { got <- "<clear>" }
+	go p.run(func(a ...any) { got <- a[0].(string) }, nil)
+	defer p.stop()
+	p.hold(holdPager, true) // the transcript opened right after a switch
+	p.clearScreen()
+	p.push("reprinted")
+	p.hold(holdPager, false)
+	select {
+	case l := <-got:
+		t.Fatalf("%q sent while the alt screen was shown", l)
+	case <-time.After(200 * time.Millisecond):
+	}
+	mu.Lock()
+	inAlt = false
+	mu.Unlock()
+	p.signal()
+	for _, want := range []string{"<clear>", "reprinted"} {
+		select {
+		case l := <-got:
+			if l != want {
+				t.Fatalf("got %q, want %q", l, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("%q not sent", want)
+		}
+	}
+	if p.handedCount() != 2 {
+		t.Fatalf("handed %d, want 2 (the clear and the line)", p.handedCount())
+	}
+}

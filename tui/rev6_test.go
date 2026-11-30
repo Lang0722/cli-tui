@@ -59,7 +59,6 @@ func TestReflowKeepsSeparator(t *testing.T) {
 	m.out.takeQueued()
 	m.Update(tea.WindowSizeMsg{Width: 50, Height: 40})
 	m.Update(reflowMsg{m.reflowGen})
-	m.out.hold(holdClear, false)
 	ev(m, protocol.Warning{Message: "after"})
 	if out := queuedPlain(m); !strings.Contains(out, "Para two.\n\n⚠ after") {
 		t.Errorf("no blank row before the cell after a reflow:\n%s", out)

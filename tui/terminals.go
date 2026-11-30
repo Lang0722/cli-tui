@@ -2,7 +2,6 @@ package tui
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -28,6 +27,11 @@ import (
 // it is committed as "• Started cmd", and its exit, whenever it comes,
 // adds a "• Ran cmd" cell with the output where the conversation is then.
 // An interrupt does not end it.
+//
+// Each thread has its own (Codex: a process manager per thread, a list per
+// ChatWidget): a subagent's commands are tracked in its conversation, and
+// the footer, /ps and /stop are about the thread on screen. Closing a
+// subagent kills its terminals; the list forgets them at ThreadClosed.
 
 // bgTerminal is one running background terminal.
 type bgTerminal struct {
@@ -92,23 +96,50 @@ func (m *model) untrackTerminal(callID, processID string) {
 	}
 }
 
-// restoreTerminals replaces the list with the backend's (SessionConfigured).
+// restoreTerminals replaces the lists with the backend's
+// (SessionConfigured): main's now, a subagent's when its thread is
+// announced (upsertThread).
 func (m *model) restoreTerminals(list []protocol.BackgroundTerminal) {
 	m.terminals, m.wait = nil, nil
+	m.agents.terminals = nil
 	for _, bt := range list {
 		key := bt.ProcessID
 		if key == "" {
 			key = bt.CallID
 		}
-		if key == "" || m.terminal(key) != nil {
+		if key == "" {
 			continue
 		}
 		t := &bgTerminal{key: key, callID: bt.CallID, command: displayCommand(bt.Command)}
 		for _, l := range strings.Split(bt.RecentOutput, "\n") {
 			t.addLine(l)
 		}
-		m.terminals = append(m.terminals, t)
+		if bt.ThreadID == "" {
+			if m.terminal(key) == nil {
+				m.terminals = append(m.terminals, t)
+			}
+			continue
+		}
+		if th := m.agents.byID[bt.ThreadID]; th != nil {
+			addTerminal(th.convo, t)
+			continue
+		}
+		if m.agents.terminals == nil {
+			m.agents.terminals = map[string][]*bgTerminal{}
+		}
+		m.agents.terminals[bt.ThreadID] = append(m.agents.terminals[bt.ThreadID], t)
 	}
+}
+
+// addTerminal adds t to c's list unless c has it (the catch-up may start
+// it too).
+func addTerminal(c *convo, t *bgTerminal) {
+	for _, have := range c.terminals {
+		if have.key == t.key {
+			return
+		}
+	}
+	c.terminals = append(c.terminals, t)
 }
 
 // forgetGoneTerminals drops, after a replay, the background commands the
@@ -202,35 +233,10 @@ func (t *bgTerminal) recentLines() []string {
 	return lines
 }
 
-// terminalsSummary is the footer text, "" without background terminals.
-// convos is every conversation of the session: main and its subagent
-// threads (each tracks the terminals its own events started).
-func (m *model) convos() []*convo {
-	out := []*convo{m.mainConvo()}
-	for _, id := range m.agents.order {
-		if t := m.agents.byID[id]; t != nil && id != "" && t.convo != nil && t.convo != out[0] {
-			out = append(out, t.convo)
-		}
-	}
-	if !slices.Contains(out, m.convo) {
-		out = append(out, m.convo)
-	}
-	return out
-}
-
-// sessionTerminals is the session's background terminals, whichever
-// thread is on screen: the backend runs them per session, and /stop
-// stops them all.
-func (m *model) sessionTerminals() []*bgTerminal {
-	var out []*bgTerminal
-	for _, c := range m.convos() {
-		out = append(out, c.terminals...)
-	}
-	return out
-}
-
+// terminalsSummary is the footer text for the thread on screen, "" when
+// it runs no background terminals.
 func (m *model) terminalsSummary() string {
-	n := len(m.sessionTerminals())
+	n := len(m.terminals)
 	if n == 0 {
 		return ""
 	}
@@ -350,7 +356,7 @@ type psProc struct {
 
 func (m *model) psOutput() Cell {
 	c := psCell{}
-	for _, t := range m.sessionTerminals() {
+	for _, t := range m.terminals {
 		c.procs = append(c.procs, psProc{command: t.command, recent: t.recentLines()})
 	}
 	return c
@@ -418,12 +424,12 @@ func commandSnippet(cmd string) (string, bool) {
 	return b.String(), false
 }
 
-// stopTerminals is /stop (alias /clean): Codex kills them all and forgets
-// them at once; their exits still print their "Ran" cells.
+// stopTerminals is /stop (alias /clean): Codex kills every terminal of
+// the thread on screen and forgets them at once; their exits still print
+// their "Ran" cells.
 func (m *model) stopTerminals() {
-	m.submit(protocol.CleanBackgroundTerminals{SessionID: m.sessionID})
-	for _, c := range m.convos() {
-		c.terminals, c.wait = nil, nil
-	}
+	m.submit(protocol.CleanBackgroundTerminals{SessionID: m.sessionID, ThreadID: m.thread})
+	m.terminals = nil
+	m.dropWait()
 	m.commit(infoCell(m.st, "Stopping all background terminals."))
 }

@@ -432,9 +432,9 @@ func (b *Backend) handle(op protocol.Op) {
 	case protocol.SlashCommand:
 		b.slash(op)
 	case protocol.CleanBackgroundTerminals:
-		b.cleanTerminals(op.SessionID)
+		b.cleanTerminals(op.SessionID, op.ThreadID)
 	case protocol.TerminateBackgroundTerminal:
-		b.terminateTerminal(op.SessionID, op.ProcessID)
+		b.terminateTerminal(op.SessionID, op.ThreadID, op.ProcessID)
 	case protocol.Shutdown:
 		b.Close()
 		b.notice(protocol.ShutdownComplete{})

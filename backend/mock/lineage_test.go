@@ -113,7 +113,7 @@ func TestMockChangeDirectoryMovesCommands(t *testing.T) {
 	w.b.mu.Lock()
 	l := w.b.attached
 	w.b.mu.Unlock()
-	m := w.b.execFor(l)
+	m := runner{b: w.b, l: l}.manager()
 	dir := t.TempDir()
 	w.submit(protocol.ChangeDirectory{Cwd: dir})
 	w.until(func(e protocol.Event) bool {

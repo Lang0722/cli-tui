@@ -79,7 +79,10 @@ func (t *turn) run(text string) {
 	defer close(t.done)
 	t.emit(protocol.TaskStarted{ContextWindow: contextWindow, StartedAt: time.Now()})
 	lower := strings.ToLower(text)
-	handled, ok := t.terminalCommand(text) // exec / poll / write: one tool call
+	handled, reply, ok := t.runner().terminalCommand(text) // exec / poll / write: one tool call
+	if handled && ok {
+		ok = t.say(reply)
+	}
 	switch {
 	case handled:
 	case len(t.skills) > 0:

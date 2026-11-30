@@ -35,6 +35,9 @@ type agentRegistry struct {
 	meta     map[string]agentThread // labels seen in replayed history
 	spawnReq map[string][2]string   // collab spawn call id → model, effort
 	picker   *agentPicker
+	// terminals are the background terminals SessionConfigured listed for
+	// threads not announced yet, by thread id (restoreTerminals).
+	terminals map[string][]*bgTerminal
 }
 
 func (r *agentRegistry) init(main *convo) {
@@ -43,6 +46,7 @@ func (r *agentRegistry) init(main *convo) {
 	r.meta = map[string]agentThread{}
 	r.spawnReq = map[string][2]string{}
 	r.picker = nil
+	r.terminals = nil
 }
 
 // hasSubagents reports whether any thread besides main can be watched.
@@ -73,6 +77,10 @@ func (m *model) upsertThread(id string) *agentThread {
 	}
 	r.byID[id] = t
 	r.order = append(r.order, id)
+	for _, bt := range r.terminals[id] {
+		addTerminal(t.convo, bt)
+	}
+	delete(r.terminals, id)
 	// Like Codex' thread switch, the thread's view starts with the
 	// session header.
 	if h := m.agents.byID[""].convo.lastHeader; h != nil {
@@ -128,6 +136,14 @@ func (m *model) observe(ev protocol.Event) (closedViewing string) {
 	case protocol.ThreadClosed:
 		if t := r.byID[e.ThreadID]; t != nil && e.ThreadID != "" {
 			t.closed, t.running = true, false
+			// Closing an agent kills its background terminals (Codex
+			// close_agent shuts its session down): no end may follow.
+			t.convo.terminals = nil
+			if t.convo == m.convo {
+				m.dropWait()
+			} else {
+				t.convo.wait = nil
+			}
 			if e.ThreadID == m.thread {
 				return e.ThreadID
 			}

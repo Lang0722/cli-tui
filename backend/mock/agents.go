@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"agenttui/backend/unifiedexec"
 	"agenttui/protocol"
 )
 
@@ -14,6 +15,12 @@ import (
 // collab tools: spawn, wait, close; the worker asks for an approval from
 // its own thread), "delegate" starts a path-addressed, parent-owned
 // reviewer (V2 activity rows). Watch them with /subagents or Alt+←/→.
+//
+// Each helper has its own background terminals (terminals.go: a manager
+// per thread). Robie leaves an indexer running, which closing him kills;
+// Bob leaves a test watcher running after his task, which only Bob's
+// thread shows (footer, /ps) and only /stop there stops. Input sent to
+// Bob's thread can be exec / poll / write, run on his own manager.
 
 var agentSeq atomic.Int64
 
@@ -31,6 +38,7 @@ type subagent struct {
 	ctx                  context.Context // lives until the thread closes
 	close                context.CancelFunc
 	turnCancel           atomic.Pointer[context.CancelFunc]
+	term                 *terminals // its background terminals (b.mu), once used
 }
 
 func (a *subagent) emit(m protocol.EventMsg) { a.b.send(a.l, a.id, m) }
@@ -92,6 +100,9 @@ func (a *subagent) loop() {
 			return
 		case text := <-a.inputs:
 			a.task(nil, text, func(ctx context.Context) (string, bool) {
+				if handled, reply, ok := (runner{a.b, a.l, a, ctx}).terminalCommand(text); handled {
+					return reply, ok && a.say(ctx, reply)
+				}
 				msg := fmt.Sprintf("%s here. Noted: %q. I'll keep that in mind for the rest of this task.", a.label(), text)
 				return msg, sleep(ctx, 300*time.Millisecond) && a.say(ctx, msg)
 			})
@@ -135,8 +146,17 @@ func (t *turn) spawn(nick, role, path, prompt string, script func(a *subagent, c
 	return a
 }
 
+// closeAgent shuts a helper down (close_agent): its task stops, its
+// background terminals are killed (their ends are sent on its thread
+// first), then the thread closes.
 func (b *Backend) closeAgent(a *subagent) {
 	a.close()
+	b.mu.Lock()
+	term := a.term
+	b.mu.Unlock()
+	if term != nil {
+		term.m.Close()
+	}
 	b.send(a.l, "", protocol.ThreadClosed{ThreadID: a.id})
 	b.mu.Lock()
 	delete(a.l.agents, a.id)
@@ -176,7 +196,16 @@ func (t *turn) agentsDemo() bool {
 			!a.exec(ctx, "cat go.mod", "module example\n\ngo 1.24\n") {
 			return "", false
 		}
+		// A real command on Robie's own manager, left running: closing
+		// Robie kills it.
+		res, _, ok := (runner{b, a.l, a, ctx}).execCommand(unifiedexec.ExecRequest{Cmd: indexerCmd, YieldTime: 250 * time.Millisecond})
+		if !ok {
+			return "", false
+		}
 		msg := "`cmd` holds the entry point and `internal` the HTTP server (`server.go`) with its tests."
+		if res.Running() {
+			msg += fmt.Sprintf(" The symbol index is still building in the background (session `%d`).", res.ProcessID)
+		}
 		return msg, a.say(ctx, msg)
 	})
 	if !t.sleep(300 * time.Millisecond) {
@@ -196,7 +225,16 @@ func (t *turn) agentsDemo() bool {
 		if !a.exec(ctx, "go test ./...", "ok  \texample/internal\t0.412s\nok  \texample/cmd\t0.108s\n") {
 			return "", false
 		}
+		// A real watcher on Bob's own manager: it outlives his task (his
+		// completion does not wait for it) and stays his.
+		res, _, ok := (runner{b, a.l, a, ctx}).execCommand(unifiedexec.ExecRequest{Cmd: watcherCmd, YieldTime: 250 * time.Millisecond})
+		if !ok {
+			return "", false
+		}
 		msg := "All tests pass: `internal` and `cmd` are green."
+		if res.Running() {
+			msg += fmt.Sprintf(" I left a test watcher running (session `%d`).", res.ProcessID)
+		}
 		return msg, a.say(ctx, msg)
 	})
 	wait := fmt.Sprintf("wait-%d", agentSeq.Add(1))
@@ -218,7 +256,7 @@ func (t *turn) agentsDemo() bool {
 	b.closeAgent(robie)
 	t.addTokens(9000)
 	return t.say("Both helpers are done: the layout is `cmd` + `internal`, and the tests pass. " +
-		"Robie is closed; Bob is still open, so you can switch to him with **Alt+→** or `/subagents` and send him more work.")
+		"Robie is closed, which stopped his indexer; Bob is still open, with his test watcher running in his own thread: switch to him with **Alt+→** or `/subagents` to see it (`/ps`, `/stop`) or send him more work.")
 }
 
 func (t *turn) delegateDemo() bool {
@@ -254,7 +292,14 @@ func (t *turn) delegateDemo() bool {
 	return t.say("The reviewer says: " + a.result.Message)
 }
 
-// interrupt cancels the thread's running task.
+// Helpers' background commands (real, they only print).
+const (
+	indexerCmd = `echo "indexing 2184 files"; i=0; while :; do sleep 3; i=$((i+1)); echo "indexed batch $i"; done`
+	watcherCmd = `echo "watching ./... for changes"; while :; do sleep 5; echo "no changes"; done`
+)
+
+// interrupt cancels the thread's running task (not its background
+// terminals).
 func (a *subagent) interrupt() {
 	if c := a.turnCancel.Load(); c != nil {
 		(*c)()

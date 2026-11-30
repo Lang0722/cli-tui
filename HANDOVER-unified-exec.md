@@ -44,16 +44,20 @@ Events the backend sends (all scoped to the session, like other events):
    `call_id` is the **`exec_command` call that started the process**, not
    the `write_stdin` call.
 5. `session_configured{..., background_terminals:[{process_id, call_id,
-   command, cwd, os_pid, recent_output}]}`: the running ones, on every
-   attach/resume (`Manager.List()`).
+   thread_id, command, cwd, os_pid, recent_output}]}`: the running ones of
+   every thread (`thread_id` empty for main), on every attach/resume
+   (`Manager.List()` of each thread's manager).
+6. A subagent's events carry its thread id in the envelope
+   (`thread_id`), these included: see [Subagents](#subagents-one-manager-per-thread).
 
 Ops the backend must handle:
 
 | Op | Do |
 |---|---|
-| `clean_background_terminals{session_id}` (`/stop`, `/clean`) | `Manager.CleanAll()`. Their end events follow (exit 137). |
-| `terminate_background_terminal{process_id, session_id}` | `Manager.Terminate(id)`; ignore unknown IDs. |
-| `interrupt` | Cancel the turn's context: a running `Exec`/`WriteStdin` returns `ErrAborted` at once, **the process keeps running**. Send `turn_aborted` as usual. |
+| `clean_background_terminals{session_id, thread_id}` (`/stop`, `/clean`) | `CleanAll()` on **that thread's** manager (`thread_id` empty: main). Their end events follow (exit 137). Other threads' terminals keep running. |
+| `terminate_background_terminal{process_id, thread_id, session_id}` | `Terminate(id)` on that thread's manager; ignore unknown IDs and threads. |
+| `interrupt` | Cancel the turn's context: a running `Exec`/`WriteStdin` returns `ErrAborted` at once, **the process keeps running**. Send `turn_aborted` as usual. The same for a subagent's thread (`interrupt{thread_id}`). |
+| closing a subagent (`close_agent`, its parent's session ending) | `Close()` on its manager (kills, sends their ends on its thread), then `thread_closed`. |
 | `shutdown` | `Manager.Close()` for every session (kills everything, waits ≤ 2 s for the end events), and cancel running turns and `!` commands. **Do it before your process exits**: commands run in sessions of their own (`setsid`), so they outlive the backend otherwise. An in-process backend needs a synchronous close (the mock's `Backend.Close`, called by `main` after the UI exits); a backend in another process does it on `shutdown` or when its stdin closes. |
 
 Ordering rules the UI relies on: begin before any delta or end of the same
@@ -70,10 +74,11 @@ its terminal list).
 
 The mock does each step; line references are to `backend/mock/terminals.go`.
 
-1. **One `unifiedexec.Manager` per conversation/session**, created lazily
-   on the first command (`execFor`). It belongs to the session, not to a
-   turn, and must outlive turns, interrupts and the UI switching to
-   another session.
+1. **One `unifiedexec.Manager` per thread**: the session's main thread
+   and each subagent its own, created lazily on the thread's first command
+   (`runner.manager`). It belongs to the thread, not to a turn, and must
+   outlive turns, interrupts and the UI switching to another session; a
+   subagent's lives until the subagent is closed.
 
    ```go
    m := unifiedexec.New(unifiedexec.Config{
@@ -178,6 +183,53 @@ Errors (`ToolError`): `aborted by user` texts on interrupt,
 closed for this session; rerun exec_command with tty=true to keep stdin
 open`, `exec_command failed: …`.
 
+## Subagents: one manager per thread
+
+Checked against Codex (`core/src/state/service.rs` `SessionServices.
+unified_exec_manager`, `session/handlers.rs` `clean_background_terminals`
+and the shutdown handler, `agent/control/legacy.rs` `close_agent`, TUI
+`app/thread_routing.rs` and `app/event_dispatch.rs`). In Codex every
+thread, subagents included, is a session of its own with its own process
+manager, and nothing is shared:
+
+- **Own processes.** A subagent's `exec_command` runs on its manager. Its
+  `<command_sessions>` lists only its processes; it cannot poll the
+  parent's, nor the parent its. Session IDs are per manager (random), so
+  two threads can both have a `4821`: key them by thread and ID. The 64
+  process limit is per thread too.
+- **Events on its thread.** Its begin, deltas, end and
+  `terminal_interaction` carry its `thread_id`. The UI tracks them in that
+  thread's conversation.
+- **Outlive its turns.** A subagent's terminal keeps running after its task
+  completes; its completion (`task_complete`, the parent's `wait`) does not
+  wait for it. Interrupting the subagent (or the parent's turn, which
+  interrupts its subagents' tasks) does not stop it.
+- **Die with it.** Closing the subagent (`close_agent`, or a tree/session
+  shutdown) terminates every process of its manager (Codex:
+  `Op::Shutdown` → `terminate_all_processes`). Send their ends before
+  `thread_closed` if you can; the UI forgets the thread's remaining
+  terminals at `thread_closed` either way.
+- **The UI is per thread on screen.** The footer, `/ps` and `/stop` are
+  about the thread being watched (Codex keeps the list per `ChatWidget`
+  and cleans `thread/backgroundTerminals/clean` for the active thread).
+  `/stop` while watching a subagent sends
+  `clean_background_terminals{thread_id}` and leaves main's terminals (and
+  other subagents') running. `/ps` and `/stop` work in a parent-owned
+  thread too (it refuses prompts, not commands). `/cd` refuses while
+  main's terminals run.
+- **Attach.** `session_configured.background_terminals` lists every
+  thread's, with `thread_id`; the UI files a subagent's under its thread
+  when the catch-up announces it (`thread_started`). The thread's
+  catch-up may also repeat the begin: that is fine.
+
+In the mock (`backend/mock/agents.go`): `runner{b, l, a, ctx}` is a
+thread that calls the tools (`a` nil for main); a subagent keeps its
+`terminals` beside its other state; `closeAgent` closes its manager before
+`thread_closed`; input sent to a subagent's thread can be `exec` /
+`poll` / `write`, run on its own manager. The `agents` demo shows it:
+Robie leaves an indexer running, which closing him kills; Bob leaves a
+test watcher running in his thread after his task.
+
 ## Behaviour to keep (Codex's)
 
 - Limits: exec yield 250 ms–30 s (default 10 s); write 250 ms–30 s
@@ -270,8 +322,7 @@ fix:
   unreachable; `/cd` did not move later commands; a `!` command could
   outlive its turn and show three cells; the wait cell came after the
   answer and survived an interrupt; `/ps` overflowed very narrow
-  terminals; `/ps`, `/stop` and the footer were empty in a subagent
-  view; a replayed command whose backend died was waited for forever;
+  terminals; a replayed command whose backend died was waited for forever;
   up to 1 MiB per command went into the session file; background
   deltas grew the catch-up log.
 
@@ -321,4 +372,10 @@ go test -run 'TestBackgroundTerminals|TestShellCommandInterrupt' ./e2e
 Then by hand: `background`, wait for the tests' `• Ran` cell to appear by
 itself, `check on them` (status row says `Waiting for background
 terminal`), `/ps`, `/stop`, Ctrl+T for the wait/interaction cells, and the
-`-log` file for `<command_sessions>` and the tool results.
+`-log` file for `<command_sessions>` and the tool results. Subagents:
+`use subagents`, approve Bob's test run, then Alt+→ to Bob: his footer
+shows his watcher and main's does not; `/stop` there stops only his;
+Robie's indexer ended when he was closed (Ctrl+T in his thread); send
+Bob `exec echo hi` to run a command on his manager. The mock tests:
+`go test -run 'TestSubagentTerminalsPerThread' ./backend/mock` and
+`go test -run 'TerminalsPerThread' ./tui`.

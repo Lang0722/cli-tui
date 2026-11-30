@@ -47,7 +47,7 @@ func (m *model) changeDirectory(arg string) tea.Cmd {
 	case !m.sessionReady:
 		m.commit(errorCell(m.st, "The session must start before you can change its working directory."))
 		return nil
-	case m.thread != "" || m.parentOwned() || m.running || len(m.queued) > 0 || m.lineage != nil || len(m.sessionTerminals()) > 0:
+	case m.thread != "" || m.parentOwned() || m.running || len(m.queued) > 0 || m.lineage != nil || len(m.terminals) > 0:
 		// Codex also refuses while background terminals run: they keep the
 		// old directory.
 		m.commit(errorCell(m.st, idlePrimaryMsg))

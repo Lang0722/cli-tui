@@ -1,6 +1,7 @@
 package mock
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -13,7 +14,9 @@ import (
 
 // Background terminals (protocol/terminals.go): the mock agent's
 // exec_command and write_stdin tools run real commands with
-// backend/unifiedexec, one Manager per session. Commands that outlive
+// backend/unifiedexec, one Manager per thread: the session's main thread
+// and each subagent have their own (Codex: every thread is a session with
+// its own process manager). Commands that outlive
 // their first wait keep running after the turn; the next turn sees them
 // in the <command_sessions> snapshot (written to the -log file, as the
 // mock's "model request") and polls them, which is how Codex's model
@@ -27,48 +30,88 @@ type terminals struct {
 	sent *unifiedexec.CommandSessions
 }
 
-// execEvents turns the manager's events into the session's events.
+// execEvents turns a thread's manager's events into the session's events.
 type execEvents struct {
-	b *Backend
-	l *live
+	b      *Backend
+	l      *live
+	thread string // "" for main
 }
 
 func pid(id int) string { return strconv.Itoa(id) }
 
 func (e execEvents) Begin(x unifiedexec.Begin) {
-	e.b.send(e.l, "", protocol.ExecCommandBegin{CallID: x.CallID, Command: x.Command, Cwd: x.Cwd,
+	e.b.send(e.l, e.thread, protocol.ExecCommandBegin{CallID: x.CallID, Command: x.Command, Cwd: x.Cwd,
 		Source: protocol.SourceUnifiedExecStartup, ProcessID: pid(x.ProcessID)})
 }
 
 func (e execEvents) Output(x unifiedexec.Output) {
-	e.b.send(e.l, "", protocol.ExecCommandOutputDelta{CallID: x.CallID, Stream: "stdout", Chunk: string(x.Chunk)})
+	e.b.send(e.l, e.thread, protocol.ExecCommandOutputDelta{CallID: x.CallID, Stream: "stdout", Chunk: string(x.Chunk)})
 }
 
 func (e execEvents) End(x unifiedexec.End) {
 	// The end is saved in the session: up to 256 KiB of the output, as
 	// for "!" commands (the manager keeps up to 1 MiB).
-	e.b.send(e.l, "", protocol.ExecCommandEnd{CallID: x.CallID, ExitCode: x.ExitCode, AggregatedOutput: capText(x.Output, maxShellOutput),
+	e.b.send(e.l, e.thread, protocol.ExecCommandEnd{CallID: x.CallID, ExitCode: x.ExitCode, AggregatedOutput: capText(x.Output, maxShellOutput),
 		DurationMs: x.Duration.Milliseconds(), Source: protocol.SourceUnifiedExecStartup, ProcessID: pid(x.ProcessID), Command: x.Command})
 }
 
 func (e execEvents) Interaction(x unifiedexec.Interaction) {
-	e.b.send(e.l, "", protocol.TerminalInteraction{CallID: x.CallID, ProcessID: pid(x.ProcessID), Stdin: x.Stdin})
+	e.b.send(e.l, e.thread, protocol.TerminalInteraction{CallID: x.CallID, ProcessID: pid(x.ProcessID), Stdin: x.Stdin})
 }
 
-// execFor returns l's manager, creating it on first use.
-func (b *Backend) execFor(l *live) *unifiedexec.Manager {
+// runner is a thread that calls the unified exec tools: a session's main
+// thread (a nil) or one of its subagents.
+type runner struct {
+	b   *Backend
+	l   *live
+	a   *subagent
+	ctx context.Context
+}
+
+func (t *turn) runner() runner { return runner{t.b, t.l, nil, t.ctx} }
+
+func (r runner) thread() string {
+	if r.a == nil {
+		return ""
+	}
+	return r.a.id
+}
+
+// name labels the thread in the log.
+func (r runner) name() string {
+	if r.a == nil {
+		return r.l.id()
+	}
+	return r.l.id() + " " + r.a.label()
+}
+
+// termLocked is the thread's unified exec state, nil before its first
+// command.
+func (r runner) termLocked() **terminals {
+	if r.a == nil {
+		return &r.l.term
+	}
+	return &r.a.term
+}
+
+// manager returns the thread's manager, creating it on first use. A
+// subagent's starts in the session's directory as it is then (Codex: the
+// child inherits the parent's cwd).
+func (r runner) manager() *unifiedexec.Manager {
+	b, l := r.b, r.l
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if l.term == nil {
+	slot := r.termLocked()
+	if *slot == nil {
 		cwd := l.f.Meta.Cwd
 		if cwd == "" {
 			cwd = b.cwd
 		}
-		id := l.id()
-		l.term = &terminals{m: unifiedexec.New(unifiedexec.Config{
+		id := r.name()
+		*slot = &terminals{m: unifiedexec.New(unifiedexec.Config{
 			Shell:  "bash",
 			Cwd:    cwd,
-			Events: execEvents{b, l},
+			Events: execEvents{b, l, r.thread()},
 			// The push alternative to polling: the mock only logs it.
 			OnExit: func(e unifiedexec.End) {
 				if e.Uncollected {
@@ -77,47 +120,63 @@ func (b *Backend) execFor(l *live) *unifiedexec.Manager {
 			},
 		})}
 	}
-	return l.term.m
+	return (*slot).m
 }
 
-// backgroundTerminalsLocked lists l's running commands for
-// SessionConfigured.
+// backgroundTerminalsLocked lists the running commands of l's threads
+// for SessionConfigured.
 func backgroundTerminalsLocked(l *live) []protocol.BackgroundTerminal {
-	if l.term == nil {
-		return nil
-	}
 	var out []protocol.BackgroundTerminal
-	for _, p := range l.term.m.List() {
-		out = append(out, protocol.BackgroundTerminal{ProcessID: pid(p.ProcessID), CallID: p.CallID,
-			Command: p.Command, Cwd: p.Cwd, OSPid: p.PID, RecentOutput: p.Output})
+	add := func(term *terminals, thread string) {
+		if term == nil {
+			return
+		}
+		for _, p := range term.m.List() {
+			out = append(out, protocol.BackgroundTerminal{ProcessID: pid(p.ProcessID), CallID: p.CallID, ThreadID: thread,
+				Command: p.Command, Cwd: p.Cwd, OSPid: p.PID, RecentOutput: p.Output})
+		}
+	}
+	add(l.term, "")
+	for _, id := range l.agentOrder {
+		if a := l.agents[id]; a != nil {
+			add(a.term, id)
+		}
 	}
 	return out
 }
 
-func (b *Backend) cleanTerminals(sessionID string) {
+// threadTerminals is the unified exec state of a thread of a session (""
+// for main), nil if it has none or the thread is unknown (closed).
+func (b *Backend) threadTerminals(sessionID, thread string) (*live, *terminals) {
 	l, err := b.target(sessionID, false)
 	if err != nil {
-		return
+		return nil, nil
 	}
 	b.mu.Lock()
-	term := l.term
-	b.mu.Unlock()
+	defer b.mu.Unlock()
+	if thread == "" {
+		return l, l.term
+	}
+	if a := l.agents[thread]; a != nil {
+		return l, a.term
+	}
+	return l, nil
+}
+
+func (b *Backend) cleanTerminals(sessionID, thread string) {
+	l, term := b.threadTerminals(sessionID, thread)
 	if term != nil {
 		n := term.m.CleanAll()
-		b.logf("[%s] /stop: killed %d background terminal(s)", l.id(), n)
+		b.logf("[%s] /stop (thread %q): killed %d background terminal(s)", l.id(), thread, n)
 	}
 }
 
-func (b *Backend) terminateTerminal(sessionID, processID string) {
-	l, err := b.target(sessionID, false)
-	id, perr := strconv.Atoi(processID)
-	if err != nil || perr != nil {
+func (b *Backend) terminateTerminal(sessionID, thread, processID string) {
+	id, err := strconv.Atoi(processID)
+	if err != nil {
 		return
 	}
-	b.mu.Lock()
-	term := l.term
-	b.mu.Unlock()
-	if term != nil {
+	if _, term := b.threadTerminals(sessionID, thread); term != nil {
 		term.m.Terminate(id)
 	}
 }
@@ -152,6 +211,11 @@ func (b *Backend) closeTerminals() {
 		if l.term != nil {
 			ms = append(ms, l.term.m)
 		}
+		for _, a := range l.agents {
+			if a.term != nil {
+				ms = append(ms, a.term.m)
+			}
+		}
 	}
 	b.mu.Unlock()
 	for _, m := range ms {
@@ -167,45 +231,46 @@ func (b *Backend) logf(format string, args ...any) {
 
 // The mock agent's side.
 
-// step is the start of a "model request": the <command_sessions>
-// snapshot, sent (logged) when it changed. It returns the snapshot.
-func (t *turn) step() unifiedexec.CommandSessions {
-	m := t.b.execFor(t.l)
+// step is the start of a "model request" of the thread: the snapshot of
+// its own processes (<command_sessions>), sent (logged) when it changed.
+// It returns the snapshot.
+func (r runner) step() unifiedexec.CommandSessions {
+	m := r.manager()
 	snap := m.Snapshot()
-	t.b.mu.Lock()
-	term := t.l.term
+	r.b.mu.Lock()
+	term := *r.termLocked()
 	changed := term.sent == nil || !term.sent.Equal(snap)
 	if changed {
 		term.sent = &snap
 	}
-	t.b.mu.Unlock()
+	r.b.mu.Unlock()
 	if changed {
-		t.b.logf("[%s] model request with developer message:\n%s", t.l.id(), snap.Fragment())
+		r.b.logf("[%s] model request with developer message:\n%s", r.name(), snap.Fragment())
 	}
 	return snap
 }
 
 var callSeq int64
 
-func (t *turn) callID() string {
-	t.b.mu.Lock()
-	defer t.b.mu.Unlock()
+func (r runner) callID() string {
+	r.b.mu.Lock()
+	defer r.b.mu.Unlock()
 	callSeq++
 	return fmt.Sprintf("ue%d", callSeq)
 }
 
 // execCommand is an exec_command call. ok is false when the turn was
 // interrupted.
-func (t *turn) execCommand(r unifiedexec.ExecRequest) (unifiedexec.Result, string, bool) {
-	t.step()
-	r.CallID = t.callID()
+func (r runner) execCommand(req unifiedexec.ExecRequest) (unifiedexec.Result, string, bool) {
+	r.step()
+	req.CallID = r.callID()
 	start := time.Now()
-	res, err := t.b.execFor(t.l).Exec(t.ctx, r)
+	res, err := r.manager().Exec(r.ctx, req)
 	text := res.Text()
 	if err != nil {
 		text = unifiedexec.ToolError(unifiedexec.ToolExecCommand, err, time.Since(start))
 	}
-	t.b.logf("[%s] exec_command %s {cmd: %q} ->\n%s", t.l.id(), r.CallID, r.Cmd, text)
+	r.b.logf("[%s] exec_command %s {cmd: %q} ->\n%s", r.name(), req.CallID, req.Cmd, text)
 	if err != nil {
 		res = unifiedexec.Result{}
 	}
@@ -213,16 +278,16 @@ func (t *turn) execCommand(r unifiedexec.ExecRequest) (unifiedexec.Result, strin
 }
 
 // writeStdin is a write_stdin call (chars "" polls).
-func (t *turn) writeStdin(id int, chars string, yield time.Duration) (unifiedexec.Result, string, bool) {
-	t.step()
-	r := unifiedexec.WriteRequest{CallID: t.callID(), ProcessID: id, Chars: chars, YieldTime: yield}
+func (r runner) writeStdin(id int, chars string, yield time.Duration) (unifiedexec.Result, string, bool) {
+	r.step()
+	req := unifiedexec.WriteRequest{CallID: r.callID(), ProcessID: id, Chars: chars, YieldTime: yield}
 	start := time.Now()
-	res, err := t.b.execFor(t.l).WriteStdin(t.ctx, r)
+	res, err := r.manager().WriteStdin(r.ctx, req)
 	text := res.Text()
 	if err != nil {
 		text = unifiedexec.ToolError(unifiedexec.ToolWriteStdin, err, time.Since(start))
 	}
-	t.b.logf("[%s] write_stdin %s {session_id: %d, chars: %q} ->\n%s", t.l.id(), r.CallID, id, chars, text)
+	r.b.logf("[%s] write_stdin %s {session_id: %d, chars: %q} ->\n%s", r.name(), req.CallID, id, chars, text)
 	if err != nil {
 		res = unifiedexec.Result{}
 	}
@@ -246,11 +311,11 @@ func (t *turn) backgroundDemo() bool {
 	if !t.say("I'll start the dev server, and run the tests while it comes up.") {
 		return false
 	}
-	server, _, ok := t.execCommand(unifiedexec.ExecRequest{Cmd: devServerCmd, YieldTime: 1500 * time.Millisecond})
+	server, _, ok := t.runner().execCommand(unifiedexec.ExecRequest{Cmd: devServerCmd, YieldTime: 1500 * time.Millisecond})
 	if !ok {
 		return false
 	}
-	tests, _, ok := t.execCommand(unifiedexec.ExecRequest{Cmd: testsCmd, YieldTime: time.Second})
+	tests, _, ok := t.runner().execCommand(unifiedexec.ExecRequest{Cmd: testsCmd, YieldTime: time.Second})
 	if !ok {
 		return false
 	}
@@ -279,7 +344,7 @@ func (t *turn) backgroundDemo() bool {
 // checkTerminals is the turn after: the snapshot shows what exists; the
 // model polls each session (collecting the ones that exited).
 func (t *turn) checkTerminals() bool {
-	snap := t.step()
+	snap := t.runner().step()
 	if len(snap.Sessions) == 0 {
 		return t.say("There are no background terminals. Say **background** to start some.")
 	}
@@ -289,7 +354,7 @@ func (t *turn) checkTerminals() bool {
 	var b strings.Builder
 	b.WriteString("Here is where things stand:\n\n")
 	for _, s := range snap.Sessions {
-		res, text, ok := t.writeStdin(s.ID, "", 0)
+		res, text, ok := t.runner().writeStdin(s.ID, "", 0)
 		if !ok {
 			return false
 		}
@@ -319,42 +384,43 @@ func (t *turn) checkTerminals() bool {
 //	poll <id> [yield=MS]          write_stdin, chars ""
 //	write <id> <text>             write_stdin (Go escapes: \n, \x03, \x04)
 //
-// and shows the tool output the model got.
-func (t *turn) terminalCommand(text string) (handled, ok bool) {
+// and answers with the tool output the model got (reply). ok is false when
+// the turn was interrupted.
+func (r runner) terminalCommand(text string) (handled bool, reply string, ok bool) {
 	fields := strings.Fields(text)
 	if len(fields) < 2 {
-		return false, false
+		return false, "", false
 	}
 	verb := strings.ToLower(fields[0])
 	switch verb {
 	case "exec":
-		r := unifiedexec.ExecRequest{}
+		req := unifiedexec.ExecRequest{}
 		rest := strings.TrimSpace(text[len(fields[0]):])
 		for {
 			opt, after, _ := strings.Cut(rest, " ")
 			if opt == "tty" {
-				r.TTY = true
+				req.TTY = true
 			} else if v, isYield := strings.CutPrefix(opt, "yield="); isYield {
 				ms, err := strconv.Atoi(v)
 				if err != nil {
-					return true, t.say("`yield=` takes milliseconds, e.g. `exec yield=2000 make`.")
+					return true, "`yield=` takes milliseconds, e.g. `exec yield=2000 make`.", true
 				}
-				r.YieldTime = max(time.Duration(ms)*time.Millisecond, time.Nanosecond)
+				req.YieldTime = max(time.Duration(ms)*time.Millisecond, time.Nanosecond)
 			} else {
 				break
 			}
 			rest = strings.TrimSpace(after)
 		}
 		if rest == "" {
-			return true, t.say("Say `exec [tty] [yield=MS] <command>`.")
+			return true, "Say `exec [tty] [yield=MS] <command>`.", true
 		}
-		r.Cmd = rest
-		_, out, ok := t.execCommand(r)
-		return true, ok && t.say("`exec_command` returned:\n\n"+fence(out))
+		req.Cmd = rest
+		_, out, ok := r.execCommand(req)
+		return true, "`exec_command` returned:\n\n" + fence(out), ok
 	case "poll", "write":
 		id, err := strconv.Atoi(fields[1])
 		if err != nil {
-			return false, false
+			return false, "", false
 		}
 		var chars string
 		var yield time.Duration
@@ -362,16 +428,16 @@ func (t *turn) terminalCommand(text string) (handled, ok bool) {
 			_, after, _ := strings.Cut(text, fields[1])
 			chars = unescape(strings.TrimPrefix(after, " "))
 			if chars == "" {
-				return true, t.say("Say `write <id> <text>`; `\\n` is Enter, `\\x03` Ctrl+C, `\\x04` Ctrl+D.")
+				return true, "Say `write <id> <text>`; `\\n` is Enter, `\\x03` Ctrl+C, `\\x04` Ctrl+D.", true
 			}
 		} else if len(fields) > 2 && strings.HasPrefix(fields[2], "yield=") {
 			ms, _ := strconv.Atoi(strings.TrimPrefix(fields[2], "yield="))
 			yield = max(time.Duration(ms)*time.Millisecond, time.Nanosecond)
 		}
-		_, out, ok := t.writeStdin(id, chars, yield)
-		return true, ok && t.say("`write_stdin` returned:\n\n"+fence(out))
+		_, out, ok := r.writeStdin(id, chars, yield)
+		return true, "`write_stdin` returned:\n\n" + fence(out), ok
 	}
-	return false, false
+	return false, "", false
 }
 
 func unescape(s string) string {
@@ -398,7 +464,8 @@ func lastLines(s string, n int) string {
 	return strings.Join(lines, "\n")
 }
 
-// hasTerminals reports whether l has commands the model knows of.
+// hasTerminals reports whether l's main thread has commands its model
+// knows of.
 func (b *Backend) hasTerminals(l *live) bool {
 	b.mu.Lock()
 	term := l.term

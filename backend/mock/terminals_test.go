@@ -316,7 +316,7 @@ func TestCloseStopsEverything(t *testing.T) {
 	w.b.mu.Lock()
 	l := w.b.attached
 	w.b.mu.Unlock()
-	m := w.b.execFor(l)
+	m := runner{b: w.b, l: l}.manager()
 	r, err := m.Exec(context.Background(), unifiedexec.ExecRequest{CallID: "bg", Cmd: "sleep 4343", YieldTime: 250 * time.Millisecond})
 	if err != nil || !r.Running() {
 		t.Fatalf("%v %+v", err, r)
@@ -351,7 +351,7 @@ func TestSessionWithTerminalIsKept(t *testing.T) {
 	l := w.b.attached
 	w.b.mu.Unlock()
 	id := l.id()
-	m := w.b.execFor(l)
+	m := runner{b: w.b, l: l}.manager()
 	if r, err := m.Exec(context.Background(), unifiedexec.ExecRequest{CallID: "bg", Cmd: "sleep 30", YieldTime: 250 * time.Millisecond}); err != nil || !r.Running() {
 		t.Fatalf("%v %+v", err, r)
 	}

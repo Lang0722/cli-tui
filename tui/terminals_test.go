@@ -327,25 +327,70 @@ func TestReplayForgetsGoneTerminal(t *testing.T) {
 	}
 }
 
-// /ps, /stop and the footer are the session's, whichever thread is shown.
-func TestTerminalsFromASubagentView(t *testing.T) {
+// Each thread has its own terminals (Codex: a process manager per
+// thread, a list per ChatWidget): the footer, /ps and /stop are about the
+// thread on screen, process IDs may repeat across threads, and closing a
+// subagent forgets its terminals.
+func TestTerminalsPerThread(t *testing.T) {
 	m, be := agentModel()
 	evIn(m, "", protocol.SessionConfigured{Model: "m", SessionID: "s1"})
 	evIn(m, "", protocol.TaskStarted{})
-	evIn(m, "", bgBegin("c1", "1", "npm run dev"))
+	evIn(m, "", bgBegin("c1", "1000", "npm run dev"))
 	evIn(m, "", protocol.ThreadStarted{ThreadID: "r1", Nickname: "Robie"})
-	m.showThread("r1")
+	evIn(m, "r1", protocol.TaskStarted{})
+	evIn(m, "r1", bgBegin("c2", "1000", "cargo watch")) // same id, other manager
+	evIn(m, "r1", protocol.TaskComplete{})
 	if v := plainView(m); !strings.Contains(v, "1 background terminal running") {
-		t.Fatalf("footer in the subagent view:\n%s", v)
+		t.Fatalf("main footer:\n%s", v)
 	}
+	m.showThread("r1")
 	printedPlain(m)
 	m.runCommand("ps", "")
-	if out := printedPlain(m); !strings.Contains(out, "• npm run dev") {
-		t.Fatalf("/ps:\n%s", out)
+	if out := printedPlain(m); !strings.Contains(out, "• cargo watch") || strings.Contains(out, "npm run dev") {
+		t.Fatalf("/ps in Robie's thread:\n%s", out)
 	}
 	m.runCommand("stop", "")
-	if countOps[protocol.CleanBackgroundTerminals](be) != 1 || len(m.sessionTerminals()) != 0 {
-		t.Fatal("/stop")
+	var stop protocol.CleanBackgroundTerminals
+	for _, op := range be.ops {
+		if o, ok := op.(protocol.CleanBackgroundTerminals); ok {
+			stop = o
+		}
+	}
+	if stop.ThreadID != "r1" || stop.SessionID != "s1" || len(m.terminals) != 0 {
+		t.Fatalf("/stop in Robie's thread: %+v, left %d", stop, len(m.terminals))
+	}
+	m.showThread("")
+	if len(m.terminals) != 1 || m.terminals[0].command != "npm run dev" {
+		t.Fatal("/stop in Robie's thread touched main's terminals")
+	}
+	// Main's end does not end Robie's process with the same id.
+	evIn(m, "r1", bgBegin("c3", "1000", "sleep 100"))
+	evIn(m, "", bgEnd("c1", "1000", 0, ""))
+	if len(m.terminals) != 0 || len(m.agents.byID["r1"].convo.terminals) != 1 {
+		t.Fatal("an end ended another thread's process")
+	}
+	evIn(m, "", protocol.ThreadClosed{ThreadID: "r1"})
+	if len(m.agents.byID["r1"].convo.terminals) != 0 {
+		t.Fatal("a closed thread keeps its terminals")
+	}
+}
+
+// SessionConfigured lists every thread's terminals; a subagent's join its
+// thread when it is announced.
+func TestRestoreTerminalsPerThread(t *testing.T) {
+	m, _ := agentModel()
+	evIn(m, "", protocol.SessionConfigured{Model: "m", SessionID: "s1", BackgroundTerminals: []protocol.BackgroundTerminal{
+		{ProcessID: "1", CallID: "a", Command: []string{"npm", "run", "dev"}},
+		{ProcessID: "1", CallID: "b", ThreadID: "r1", Command: []string{"cargo", "watch"}},
+	}})
+	if len(m.terminals) != 1 || m.terminals[0].command != "npm run dev" {
+		t.Fatalf("main: %d", len(m.terminals))
+	}
+	evIn(m, "", protocol.ThreadStarted{ThreadID: "r1", Nickname: "Robie"})
+	evIn(m, "r1", bgBegin("b", "1", "cargo watch")) // the catch-up repeats it
+	r := m.agents.byID["r1"].convo
+	if len(r.terminals) != 1 || r.terminals[0].command != "cargo watch" {
+		t.Fatalf("Robie: %d", len(r.terminals))
 	}
 }
 

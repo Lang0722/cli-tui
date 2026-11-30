@@ -194,6 +194,10 @@ func TestSubagents(t *testing.T) {
 	s.waitFor("Bob [worker]: Completed - All tests pass")
 	s.waitFor("• Closed Robie [explorer]")
 	s.waitIdle()
+	// Bob's test watcher is his: main's footer does not count it.
+	if strings.Contains(s.screen(), "background terminal") {
+		t.Errorf("main counts a helper's terminal:\n%s", s.screen())
+	}
 
 	s.submit("/subagents")
 	s.waitScreen("Select an agent to watch.")
@@ -214,6 +218,11 @@ func TestSubagents(t *testing.T) {
 	if n := s.count(`› check the flaky one`); n != 1 {
 		t.Errorf("typed input shown %d times", n)
 	}
+	// His watcher outlived his task; /stop here stops it, not main's.
+	s.waitScreen("1 background terminal running")
+	s.submit("/stop")
+	s.waitFor("Stopping all background terminals.")
+	s.waitFor("• Ran echo \"watching ./... for changes\"")
 	s.keys("M-Left") // Main, Bob: Robie is skipped
 	s.poll("back on the main thread", func() bool { return strings.Contains(s.screen(), "· Main [default]") })
 }

@@ -426,7 +426,7 @@ func TestLiveSubagentsCatchUp(t *testing.T) {
 	req := w.evs[len(w.evs)-1]
 	w.submit(protocol.SlashCommand{Name: "new"})
 	w.until(is[protocol.SessionConfigured], 2*time.Second)
-	time.Sleep(1500 * time.Millisecond) // Robie finishes meanwhile
+	time.Sleep(2500 * time.Millisecond) // Robie finishes meanwhile
 	w.submit(protocol.ResumeSession{ID: a})
 	w.until(func(e protocol.Event) bool { return is[protocol.SessionConfigured](e) && e.Session == a }, 2*time.Second)
 	i := w.mark()

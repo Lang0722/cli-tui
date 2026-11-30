@@ -155,8 +155,8 @@ stdout → {"id":"1","msg":{"type":"agent_message_delta","delta":"Sure"}}
 | `interrupt` | Esc or Ctrl+C while running; reply with `turn_aborted`. Background terminals keep running. |
 | `exec_approval` / `patch_approval{call_id,decision}` | answers an approval. `decision` is one of `approved`, `approved_for_session`, `approved_for_prefix` (exec only, with `prefix`: the request's `proposed_prefix`), `denied`, `abort`. |
 | `shell_command{command}` | `!cmd` shell mode; run it and report it with `exec_command_*` and `source:"user_shell"`. During a turn it is part of that turn (send `task_complete` after its end). Outside a turn, frame it with `task_started` … `task_complete` (Codex runs it as a turn of its own, which `interrupt` aborts: end it with exit code -1 and `command aborted by user`). |
-| `clean_background_terminals` | `/stop` (alias `/clean`): kill every background terminal of the session; their `exec_command_end` events follow. See [Background terminals](#background-terminals). |
-| `terminate_background_terminal{process_id}` | kill one background terminal; its `exec_command_end` follows |
+| `clean_background_terminals{thread_id?}` | `/stop` (alias `/clean`): kill every background terminal of the thread on screen (`thread_id` empty: main); their `exec_command_end` events follow. See [Background terminals](#background-terminals). |
+| `terminate_background_terminal{process_id,thread_id?}` | kill one background terminal of a thread; its `exec_command_end` follows |
 | `selection_response{id,index,text?}` | answers a `selection_request`; `index` -1 means cancelled or answered with `text` |
 | `rewind{user_message_index}` | Esc Esc then Enter: drop that user message (0-based) and everything after it |
 | `slash_command{name,args}` | backend slash commands: the built-in `/new`, `/model`, `/approvals`, `/compact`, `/init`, `/review`, and any the backend advertised with `slash_commands` |
@@ -185,7 +185,7 @@ began), which the elapsed time counts from.
 
 | event | renders as |
 |---|---|
-| `session_configured` | the header box. Set `resumed:true` when answering a resume, and `title` to name the conversation. `background_terminals:[{process_id,call_id,command,cwd?,os_pid?,recent_output?}]` lists the session's running background terminals. Optional `permissions` (e.g. `workspace-write`) and `approval_mode` (e.g. `on-request`) show in `/status` and the status line. `initial_messages` replays a saved conversation: a list of event `msg` objects, e.g. `{"type":"user_message","message":"hi","images":["/tmp/a.png"]}` then `{"type":"agent_message","message":"…"}`, exec, patch, plan and tool events. |
+| `session_configured` | the header box. Set `resumed:true` when answering a resume, and `title` to name the conversation. `background_terminals:[{process_id,call_id,thread_id?,command,cwd?,os_pid?,recent_output?}]` lists the running background terminals of every thread of the session. Optional `permissions` (e.g. `workspace-write`) and `approval_mode` (e.g. `on-request`) show in `/status` and the status line. `initial_messages` replays a saved conversation: a list of event `msg` objects, e.g. `{"type":"user_message","message":"hi","images":["/tmp/a.png"]}` then `{"type":"agent_message","message":"…"}`, exec, patch, plan and tool events. |
 | `session_updated{model?,reasoning_effort?,cwd?,permissions?,approval_mode?}` | a mid-session settings change (after `/model`, `/approvals`, …): prints `Model changed to …` / `Permissions updated to …` and updates the header, `/status` and the status line. Omitted fields keep their value. |
 | `slash_commands{commands:[{name,description,available_during_task}]}` | adds backend commands to the `/` popup (each advertisement replaces the last). Names that clash with a built-in are ignored. |
 | `session_title{title}` | renames the conversation (status line and window title `thread-name`) |
@@ -450,6 +450,12 @@ mock uses it); `protocol/terminals.go` documents the events.
   comes, prints `• Ran cmd` with the output. `/ps` lists them with their
   last 3 lines of output; `/stop` (or `/clean`) kills them all. `/cd` is
   refused while any run.
+- **Subagents** (as in Codex) each have their own: a helper's commands run
+  on its own process manager, its model polls only those, they outlive its
+  task and interrupts, and closing the helper kills them. The footer, `/ps`
+  and `/stop` are about the thread on screen. In the mock's `agents` demo
+  Robie's indexer dies when he is closed, and Bob's test watcher keeps
+  running in his thread.
 - **Porting it to a real backend:** see
   [HANDOVER-unified-exec.md](HANDOVER-unified-exec.md) (the UI contract,
   wiring steps, exact model-facing texts, and the review results).

@@ -106,22 +106,33 @@ func TestMockAnnouncesTheFreshSessionID(t *testing.T) {
 	}
 }
 
-// /cd moves where the agent's later commands run, also once the
-// session's terminal manager exists.
+// /cd moves where the agent's and its subagents' later commands run,
+// also once their terminal managers exist; a subagent spawned later
+// starts there.
 func TestMockChangeDirectoryMovesCommands(t *testing.T) {
 	w, _ := newLoggedWatcher(t)
 	w.b.mu.Lock()
 	l := w.b.attached
+	helper := &subagent{id: "t-helper", nick: "Helper", b: w.b, l: l}
+	l.agents[helper.id] = helper
 	w.b.mu.Unlock()
 	m := runner{b: w.b, l: l}.manager()
+	hm := runner{b: w.b, l: l, a: helper}.manager()
 	dir := t.TempDir()
 	w.submit(protocol.ChangeDirectory{Cwd: dir})
 	w.until(func(e protocol.Event) bool {
 		sc, ok := e.Msg.(protocol.SessionConfigured)
 		return ok && sc.Cwd == dir
 	}, 2*time.Second)
-	r, err := m.Exec(context.Background(), unifiedexec.ExecRequest{CallID: "c", Cmd: "pwd"})
-	if err != nil || strings.TrimSpace(r.Output) != dir {
-		t.Fatalf("pwd after /cd: %v %q", err, r.Output)
+	late := &subagent{id: "t-late", nick: "Late", b: w.b, l: l}
+	w.b.mu.Lock()
+	l.agents[late.id] = late
+	w.b.mu.Unlock()
+	lm := runner{b: w.b, l: l, a: late}.manager()
+	for name, m := range map[string]*unifiedexec.Manager{"main": m, "subagent": hm, "later subagent": lm} {
+		r, err := m.Exec(context.Background(), unifiedexec.ExecRequest{CallID: "c-" + name, Cmd: "pwd"})
+		if err != nil || strings.TrimSpace(r.Output) != dir {
+			t.Errorf("%s: pwd after /cd: %v %q", name, err, r.Output)
+		}
 	}
 }

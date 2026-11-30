@@ -452,7 +452,8 @@ mock uses it); `protocol/terminals.go` documents the events.
   refused while any run.
 - **Subagents** (as in Codex) each have their own: a helper's commands run
   on its own process manager, its model polls only those, they outlive its
-  task and interrupts, and closing the helper kills them. The footer, `/ps`
+  task and interrupts, and closing the helper kills them. `/cd` moves the
+  helpers' later commands along with the main agent's. The footer, `/ps`
   and `/stop` are about the thread on screen. In the mock's `agents` demo
   Robie's indexer dies when he is closed, and Bob's test watcher keeps
   running in his thread.

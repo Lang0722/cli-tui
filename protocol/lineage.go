@@ -10,7 +10,9 @@ package protocol
 
 // ChangeDirectory asks the backend to continue the session in Cwd. The UI
 // has already resolved it (~, relative paths) to an absolute path and
-// checked that it is a directory it can access.
+// checked that it is a directory it can access. Later commands of the
+// session's agent and of its open subagents run there (running ones keep
+// their directory), and subagents spawned later start there.
 type ChangeDirectory struct {
 	Cwd       string `json:"cwd"`
 	SessionID string `json:"session_id,omitempty"` // see sessions_live.go

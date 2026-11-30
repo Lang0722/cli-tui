@@ -154,9 +154,12 @@ The mock does each step; line references are to `backend/mock/terminals.go`.
    and `session_configured.background_terminals`
    (`backgroundTerminalsLocked`, from `m.List()`).
 
-7. **Directory changes.** Call `m.SetCwd(newCwd)` when the session's
-   directory changes; relative `workdir` arguments resolve against it.
-   The UI refuses `/cd` while terminals run.
+7. **Directory changes.** Call `SetCwd(newCwd)` on **every thread's
+   manager** (main and each open subagent) when the session's directory
+   changes, and create later managers there; relative `workdir`
+   arguments resolve against it. Running commands keep their directory.
+   The UI refuses `/cd` while main's terminals run (a subagent's do not
+   block it).
 
 ## What the model sees (exact texts)
 
@@ -217,6 +220,11 @@ manager, and nothing is shared:
   other subagents') running. `/ps` and `/stop` work in a parent-owned
   thread too (it refuses prompts, not commands). `/cd` refuses while
   main's terminals run.
+- **`/cd` moves subagents too** (our choice; Codex's child inherits the
+  parent's directory when it is spawned). After `/cd`, every open
+  subagent's later commands run in the new directory, as main's do, and
+  a subagent spawned later starts there. Commands already running keep
+  theirs.
 - **Attach.** `session_configured.background_terminals` lists every
   thread's, with `thread_id`; the UI files a subagent's under its thread
   when the catch-up announces it (`thread_started`). The thread's

@@ -94,9 +94,9 @@ func (r runner) termLocked() **terminals {
 	return &r.a.term
 }
 
-// manager returns the thread's manager, creating it on first use. A
-// subagent's starts in the session's directory as it is then (Codex: the
-// child inherits the parent's cwd).
+// manager returns the thread's manager, creating it on first use, in the
+// session's directory (Codex: a child inherits the parent's cwd); /cd
+// moves every thread's (changeDir).
 func (r runner) manager() *unifiedexec.Manager {
 	b, l := r.b, r.l
 	b.mu.Lock()

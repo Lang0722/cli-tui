@@ -8,7 +8,8 @@ import (
 )
 
 // changeDir is the mock /cd: the session continues in cwd (later shell
-// commands run there and new sessions start there), and the UI redraws it
+// commands of the agent and of its subagents run there, and new sessions
+// start there), and the UI redraws it
 // with its history, as Codex does after a directory change.
 func (b *Backend) changeDir(l *live, cwd string) {
 	if fi, err := os.Stat(cwd); err != nil || !fi.IsDir() {
@@ -18,8 +19,15 @@ func (b *Backend) changeDir(l *live, cwd string) {
 	b.mu.Lock()
 	b.cwd = cwd
 	l.f.Meta.Cwd = cwd
+	// The agent's next commands run there, its subagents' too (a subagent
+	// spawned later starts there); running commands keep their directory.
 	if l.term != nil {
-		l.term.m.SetCwd(cwd) // the agent's next commands run there
+		l.term.m.SetCwd(cwd)
+	}
+	for _, a := range l.agents {
+		if a.term != nil {
+			a.term.m.SetCwd(cwd)
+		}
 	}
 	var err error
 	if l.f.Meta.Messages > 0 { // an unused session isn't saved yet

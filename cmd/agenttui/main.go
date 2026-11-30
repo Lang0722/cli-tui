@@ -89,6 +89,7 @@ func main() {
 
 	var be protocol.Backend
 	var child *stdio.Backend
+	var mockBackend *mock.Backend
 	var logw io.Writer = io.Discard
 	if *logPath != "" {
 		f, err := os.OpenFile(*logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
@@ -119,7 +120,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
-		be = b
+		be, mockBackend = b, b
 	}
 
 	err = tui.Run(ctx, tui.Options{
@@ -134,6 +135,11 @@ func main() {
 		Config:            cfg,
 		ConfigPath:        *configPath,
 	})
+	if mockBackend != nil {
+		// Its commands run in sessions of their own: stop them (and its
+		// turns) before exiting, or they would outlive the program.
+		mockBackend.Close()
+	}
 	if child != nil {
 		// Deliver shutdown and give the agent time to exit cleanly before
 		// SIGTERM/SIGKILL (it would otherwise be killed with the UI).

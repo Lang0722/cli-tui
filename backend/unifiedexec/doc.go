@@ -28,10 +28,12 @@
 // take the turn's context: when the user interrupts, the call returns
 // ErrAborted at once ("aborted by user") and the process keeps running.
 // Processes survive the end of the turn too; a later turn can poll them.
-// Only Terminate (one), CleanAll (Codex's /stop) and Close (shutdown) stop
-// them. At most 64 are kept: starting another prunes the least recently
-// used, preferring one that has exited, never one of the 8 most recently
-// used.
+// Only Terminate (one), CleanAll (Codex's /stop), Close (shutdown) and
+// pruning stop them: at most 64 are kept, and starting another prunes the
+// least recently used, preferring one that has exited, never one of the 8
+// most recently used. A write to a PTY that fails, or that blocks because
+// the program does not read its input, leaves the process running (an
+// interrupt ends the blocked write).
 //
 // # How the model learns that a background command finished
 //
@@ -51,6 +53,9 @@
 // when a process exits after its exec_command call returned, with
 // End.Uncollected set while no call has collected the exit yet.
 //
+// A call whose result carries an exit code returns after that process's
+// End was sent, so a UI hears of the exit before the model does.
+//
 // # Events for the UI
 //
 // Config.Events gets Begin, Output (live, at most 8 KiB each) and End for
@@ -60,6 +65,13 @@
 // terminal (Codex's footer: "1 background terminal running · /ps to view
 // · /stop to close") from its Begin to its End. List is what /ps shows
 // (and what a UI that attaches later needs to rebuild that state).
+//
+// The events are sent from the package's goroutines. End is sent while
+// the process's interaction lock is held: a handler must not call
+// WriteStdin for that process (it would deadlock), and should be quick.
+// No Output follows the End of the same process. Output text is valid
+// UTF-8 in Result, End and Info (invalid bytes become U+FFFD); the raw
+// Output chunks end on character boundaries.
 //
 // # Not here
 //

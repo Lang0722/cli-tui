@@ -45,7 +45,9 @@ func (e execEvents) Output(x unifiedexec.Output) {
 }
 
 func (e execEvents) End(x unifiedexec.End) {
-	e.b.send(e.l, "", protocol.ExecCommandEnd{CallID: x.CallID, ExitCode: x.ExitCode, AggregatedOutput: x.Output,
+	// The end is saved in the session: up to 256 KiB of the output, as
+	// for "!" commands (the manager keeps up to 1 MiB).
+	e.b.send(e.l, "", protocol.ExecCommandEnd{CallID: x.CallID, ExitCode: x.ExitCode, AggregatedOutput: capText(x.Output, maxShellOutput),
 		DurationMs: x.Duration.Milliseconds(), Source: protocol.SourceUnifiedExecStartup, ProcessID: pid(x.ProcessID), Command: x.Command})
 }
 
@@ -121,6 +123,28 @@ func (b *Backend) terminateTerminal(sessionID, processID string) {
 }
 
 // closeTerminals kills every session's commands (shutdown).
+// Close stops everything the backend runs: turns (and their "!"
+// commands), standalone "!" commands, every background terminal, then the
+// MCP servers. It is what Shutdown does; a program embedding the mock
+// calls it before exiting, since processes run in their own sessions and
+// would outlive it. Safe to call more than once.
+func (b *Backend) Close() {
+	b.closeOnce.Do(func() {
+		b.mu.Lock()
+		for _, l := range b.sessions {
+			if l.cancel != nil {
+				l.cancel()
+			}
+			for _, stop := range l.shellStops {
+				stop()
+			}
+		}
+		b.mu.Unlock()
+		b.closeTerminals()
+		b.closeMcp()
+	})
+}
+
 func (b *Backend) closeTerminals() {
 	b.mu.Lock()
 	var ms []*unifiedexec.Manager

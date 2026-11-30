@@ -154,7 +154,7 @@ stdout → {"id":"1","msg":{"type":"agent_message_delta","delta":"Sure"}}
 | `user_input{text,images?,skills?}` | Enter, or a queued message when the turn ends. Images come from Ctrl+V / Alt+V or a pasted image path. `skills` lists the enabled skills mentioned as `$name` in the text: `[{name,path}]`. |
 | `interrupt` | Esc or Ctrl+C while running; reply with `turn_aborted`. Background terminals keep running. |
 | `exec_approval` / `patch_approval{call_id,decision}` | answers an approval. `decision` is one of `approved`, `approved_for_session`, `approved_for_prefix` (exec only, with `prefix`: the request's `proposed_prefix`), `denied`, `abort`. |
-| `shell_command{command}` | `!cmd` shell mode; run it and report it with `exec_command_*` and `source:"user_shell"`. Outside a turn, frame it with `task_started` … `task_complete` (Codex runs it as a turn of its own, which `interrupt` aborts: end it with exit code -1 and `command aborted by user`). |
+| `shell_command{command}` | `!cmd` shell mode; run it and report it with `exec_command_*` and `source:"user_shell"`. During a turn it is part of that turn (send `task_complete` after its end). Outside a turn, frame it with `task_started` … `task_complete` (Codex runs it as a turn of its own, which `interrupt` aborts: end it with exit code -1 and `command aborted by user`). |
 | `clean_background_terminals` | `/stop` (alias `/clean`): kill every background terminal of the session; their `exec_command_end` events follow. See [Background terminals](#background-terminals). |
 | `terminate_background_terminal{process_id}` | kill one background terminal; its `exec_command_end` follows |
 | `selection_response{id,index,text?}` | answers a `selection_request`; `index` -1 means cancelled or answered with `text` |
@@ -450,6 +450,9 @@ mock uses it); `protocol/terminals.go` documents the events.
   comes, prints `• Ran cmd` with the output. `/ps` lists them with their
   last 3 lines of output; `/stop` (or `/clean`) kills them all. `/cd` is
   refused while any run.
+- **Porting it to a real backend:** see
+  [HANDOVER-unified-exec.md](HANDOVER-unified-exec.md) (the UI contract,
+  wiring steps, exact model-facing texts, and the review results).
 
 ## Directories, forks and hooks
 

@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"agenttui/protocol"
 )
@@ -32,19 +33,20 @@ const (
 )
 
 type Backend struct {
-	events  chan protocol.Event
-	store   store
-	cwd     string // where new sessions start (/cd changes it)
-	mu      sync.Mutex
-	model   string
-	effort  string
-	access  int // index into accessModes
-	turn    atomic.Int64
-	saveErr bool                // a save failure was already reported
-	hooks   []protocol.HookInfo // /hooks (hooks.go)
-	mcp     mcpState            // MCP servers (mcp.go)
-	log     io.Writer           // Options.Log
-	answers map[string]answerWait
+	events    chan protocol.Event
+	store     store
+	cwd       string // where new sessions start (/cd changes it)
+	mu        sync.Mutex
+	closeOnce sync.Once
+	model     string
+	effort    string
+	access    int // index into accessModes
+	turn      atomic.Int64
+	saveErr   bool                // a save failure was already reported
+	hooks     []protocol.HookInfo // /hooks (hooks.go)
+	mcp       mcpState            // MCP servers (mcp.go)
+	log       io.Writer           // Options.Log
+	answers   map[string]answerWait
 
 	// sessions are the loaded sessions (live.go); attached is the one the
 	// UI shows. sendMu orders every event send against attaching.
@@ -298,9 +300,20 @@ func (b *Backend) handle(op protocol.Op) {
 			return
 		}
 		b.mu.Lock()
-		if l.cancel != nil {
+		if t := l.active; t != nil && !t.finishing {
+			t.shells.Add(1) // part of the running turn, which waits for it
 			b.mu.Unlock()
-			go b.runShell(l, op.Command) // part of the running turn
+			go func() {
+				defer t.shells.Done()
+				b.runShell(l, op.Command, t)
+			}()
+			return
+		}
+		if l.cancel != nil {
+			// The turn is ending: run it as its own turn right after.
+			op.SessionID = l.id()
+			l.pending = append(l.pending, op)
+			b.mu.Unlock()
 			return
 		}
 		// Codex runs a "!" command outside a turn as a turn of its own
@@ -423,8 +436,7 @@ func (b *Backend) handle(op protocol.Op) {
 	case protocol.TerminateBackgroundTerminal:
 		b.terminateTerminal(op.SessionID, op.ProcessID)
 	case protocol.Shutdown:
-		b.closeMcp()
-		b.closeTerminals()
+		b.Close()
 		b.notice(protocol.ShutdownComplete{})
 	}
 }
@@ -452,7 +464,9 @@ func (b *Backend) attachedAs(id, what string) *live {
 // auxiliary command): interrupting the turn kills it. An interrupt while
 // no turn runs kills the session's "!" commands. Either way it ends with exit code -1 and
 // "command aborted by user".
-func (b *Backend) runShell(l *live, command string) {
+// runShell runs a user's "!" command, in turn t (which an interrupt
+// ends, killing the command).
+func (b *Backend) runShell(l *live, command string, t *turn) {
 	id := fmt.Sprintf("sh-%d", time.Now().UnixNano())
 	b.mu.Lock()
 	cwd := l.f.Meta.Cwd // /cd changes it from the op loop
@@ -460,8 +474,8 @@ func (b *Backend) runShell(l *live, command string) {
 		cwd = b.cwd
 	}
 	parent := context.Background()
-	if l.active != nil {
-		parent = l.active.ctx
+	if t != nil {
+		parent = t.ctx
 	}
 	ctx, cancel := context.WithCancel(parent)
 	l.shellStops[id] = cancel // an interrupt while no turn runs stops it
@@ -485,7 +499,7 @@ func (b *Backend) runShell(l *live, command string) {
 	cmd.Stdout, cmd.Stderr = out, out
 	cmd.WaitDelay = time.Second // don't wait on pipes held by background children
 	if err := cmd.Start(); err != nil {
-		b.send(l, "", protocol.ExecCommandEnd{CallID: id, ExitCode: 127, AggregatedOutput: err.Error(), Source: protocol.SourceUserShell})
+		b.send(l, "", protocol.ExecCommandEnd{CallID: id, Command: argv, ExitCode: 127, AggregatedOutput: err.Error(), Source: protocol.SourceUserShell})
 		return
 	}
 	var aborted, timedOut atomic.Bool
@@ -517,7 +531,7 @@ func (b *Backend) runShell(l *live, command string) {
 		output += fmt.Sprintf("\n(timed out after %s)\n", shellTimeout)
 	}
 	dur := time.Since(start)
-	b.send(l, "", protocol.ExecCommandEnd{CallID: id, ExitCode: code, AggregatedOutput: output, DurationMs: dur.Milliseconds(), Source: protocol.SourceUserShell})
+	b.send(l, "", protocol.ExecCommandEnd{CallID: id, Command: argv, ExitCode: code, AggregatedOutput: output, DurationMs: dur.Milliseconds(), Source: protocol.SourceUserShell})
 	b.logf("[%s] the model's next request gets:\n%s", l.id(), userShellRecord(command, code, dur, output))
 }
 
@@ -561,6 +575,20 @@ func (c *cappedOutput) Write(p []byte) (int, error) {
 		c.onChunk(string(p))
 	}
 	return len(p), nil
+}
+
+// capText is s cut to its first and last max/2 bytes (on character
+// boundaries), as cappedOutput keeps them.
+func capText(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	head, tail := s[:max/2], s[len(s)-max/2:]
+	head = strings.ToValidUTF8(head, "")
+	for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
+		tail = tail[1:]
+	}
+	return head + fmt.Sprintf("\n… (%d bytes elided)\n", len(s)-len(head)-len(tail)) + tail
 }
 
 func (c *cappedOutput) String() string {

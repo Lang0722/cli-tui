@@ -22,7 +22,11 @@ package protocol
 //     runs, inside or outside a turn.
 //   - ExecCommandEnd (Source and ProcessID again) when it exits: possibly
 //     long after its turn ended. The UI then prints its result ("• Ran
-//     cmd" with the output) where the conversation is.
+//     cmd" with the output) where the conversation is. No delta follows
+//     it. When the model is told of the exit within the call (the tool
+//     result has the exit code), send the end before the model's answer
+//     streams: else the cell is committed as "Started" and the "Ran" cell
+//     comes after the answer.
 //   - An interrupted turn does not end these commands: send TurnAborted,
 //     and no ExecCommandEnd until they really exit. The UI keeps their
 //     cells open ("Running" in the transcript).
@@ -54,8 +58,10 @@ package protocol
 //
 // User shell commands ("!cmd", ShellCommand) are not background
 // terminals: Codex runs them to completion (with a one hour timeout).
-// While a turn runs they belong to it: interrupting the turn kills them,
-// and their ExecCommandEnd has exit code -1 and "command aborted by user".
+// While a turn runs they belong to it: the turn completes after they end,
+// and interrupting the turn kills them (their ExecCommandEnd has exit code
+// -1 and "command aborted by user"). Outside a turn one is a turn of its
+// own (TaskStarted ... TaskComplete/TurnAborted).
 
 // Exec command sources (ExecCommandBegin/End.Source).
 const (

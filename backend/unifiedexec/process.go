@@ -2,8 +2,10 @@ package unifiedexec
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,10 +37,14 @@ type process struct {
 	exitedCh  chan struct{}
 	closedCh  chan struct{} // the output reader is done
 	drainedCh chan struct{} // the delta streamer has flushed
+	stopCh    chan struct{} // closed to make the streamer stop early
+	stopOnce  sync.Once
+	endSent   chan struct{} // closed once the end event was sent
 	chunks    chan []byte   // output for the delta streamer
 
 	lock       chan struct{} // the interaction lock: one call (or the end event) at a time
-	initial    atomic.Bool   // the exec_command call that started it is still collecting
+	initial    atomic.Bool   // the exec_command call that started it is still collecting (written under Manager.mu)
+	outlived   bool          // its exec_command call returned while it ran (guarded by Manager.mu)
 	terminated atomic.Bool
 	lastUsed   time.Time // guarded by Manager.mu
 }
@@ -50,7 +56,8 @@ func startProcess(argv []string, dir string, env []string, tty bool) (*process, 
 		command: argv, cwd: dir, tty: tty, cmd: cmd,
 		pending: newHeadTail(OutputMaxBytes), transcript: newHeadTail(OutputMaxBytes),
 		changed: make(chan struct{}), exitedCh: make(chan struct{}), closedCh: make(chan struct{}),
-		drainedCh: make(chan struct{}), chunks: make(chan []byte, 256), lock: make(chan struct{}, 1),
+		drainedCh: make(chan struct{}), stopCh: make(chan struct{}), endSent: make(chan struct{}),
+		chunks: make(chan []byte, 16), lock: make(chan struct{}, 1),
 	}
 	newGroup(cmd, tty)
 	if tty {
@@ -94,27 +101,36 @@ func (p *process) notifyLocked() {
 	p.changed = make(chan struct{})
 }
 
+// readBufferSize is how much one read takes from the output.
+const readBufferSize = 64 << 10
+
 func (p *process) read() {
-	buf := make([]byte, 8192)
+	buf := make([]byte, readBufferSize)
 	for {
 		n, err := p.out.Read(buf)
 		if n > 0 {
-			chunk := append([]byte(nil), buf[:n]...)
 			p.mu.Lock()
-			p.pending.push(chunk)
-			p.transcript.push(chunk)
+			p.pending.push(buf[:n])
+			p.transcript.push(buf[:n])
 			p.notifyLocked()
 			p.mu.Unlock()
-			select {
-			case p.chunks <- chunk:
-			default: // a slow listener misses live output; the end event has it all
+			if !isClosed(p.drainedCh) {
+				select {
+				case p.chunks <- append([]byte(nil), buf[:n]...):
+				default: // a slow listener misses live output; the end event has it all
+				}
 			}
 		}
 		if err != nil {
 			break
 		}
 	}
-	p.out.Close()
+	// A PTY master stays open until the process is released: closing it
+	// would hang up the terminal (SIGHUP) of a process that only closed
+	// its own copies of it (exec >/dev/null ...).
+	if !p.tty {
+		p.out.Close()
+	}
 	close(p.chunks)
 	p.mu.Lock()
 	close(p.closedCh)
@@ -147,10 +163,11 @@ func (p *process) exitCode() int {
 	return p.code
 }
 
+// output is all of it (head and tail past 1 MiB), as valid UTF-8.
 func (p *process) output() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return string(p.transcript.withMarker())
+	return strings.ToValidUTF8(string(p.transcript.withMarker()), "\uFFFD")
 }
 
 // outputTail is the last n bytes of the output (without copying the rest:
@@ -169,7 +186,8 @@ func (p *process) outputTail(n int) string {
 }
 
 // terminate kills the process group. The output is closed shortly after,
-// even if something outside the group still holds it open.
+// even if something outside the group still holds it open (and a PTY
+// master in any case).
 func (p *process) terminate() {
 	p.terminated.Store(true)
 	_ = killGroup(p.cmd)
@@ -188,19 +206,38 @@ func (p *process) closeOutputSoon() {
 		select {
 		case <-p.closedCh:
 		case <-time.After(trailingOutputGrace * 2):
-			p.out.Close()
 		}
+		p.out.Close() // a second Close (the pipe's reader did one) is harmless
 	}()
 }
 
 func (p *process) interrupt() error { return interruptGroup(p.cmd) }
 
-func (p *process) write(s string) error {
-	if _, err := p.input.WriteString(s); err != nil {
-		return ErrWriteToStdin
+// write writes s to the PTY. A program that does not read its input
+// (raw mode, busy) fills the PTY's buffer and blocks the write: it gives
+// up when ctx ends (ErrAborted), and stops when the process exits.
+func (p *process) write(ctx context.Context, s string) error {
+	b := []byte(s)
+	for len(b) > 0 {
+		_ = p.input.SetWriteDeadline(time.Now().Add(writePollInterval))
+		n, err := p.input.Write(b)
+		b = b[n:]
+		switch {
+		case err == nil:
+		case !errors.Is(err, os.ErrDeadlineExceeded):
+			return ErrWriteToStdin
+		case ctx.Err() != nil:
+			return ErrAborted
+		case p.hasExited():
+			return nil // the exit is what the call reports
+		}
 	}
 	return nil
 }
+
+// writePollInterval is how often a blocked PTY write checks for an
+// interrupt.
+const writePollInterval = 50 * time.Millisecond
 
 // acquire takes the interaction lock, or gives up when ctx ends.
 func (p *process) acquire(ctx context.Context) bool {
@@ -235,11 +272,14 @@ func (p *process) collect(ctx context.Context, deadline time.Time) (out headTail
 	for {
 		p.mu.Lock()
 		changed := p.changed
+		// closedCh is closed under mu after the last output was pushed:
+		// checked here, with the drain, so the last chunk cannot land
+		// between an empty drain and the check.
+		closed := isClosed(p.closedCh)
 		drained := p.pending
 		p.pending = newHeadTail(OutputMaxBytes)
 		exited := p.exited
 		p.mu.Unlock()
-		closed := isClosed(p.closedCh)
 		if drained.total() > 0 {
 			out.pushBuffer(drained)
 			if !time.Now().Before(deadline) {
@@ -269,12 +309,20 @@ func (p *process) collect(ctx context.Context, deadline time.Time) (out headTail
 			t.Stop()
 		case <-ctx.Done():
 			t.Stop()
-			return out, true
+			// What this call took goes back for the next one.
+			p.mu.Lock()
+			out.pushBuffer(p.pending)
+			p.pending = out
+			p.mu.Unlock()
+			return headTail{}, true
 		case <-t.C:
 			return out, false
 		}
 	}
 }
+
+// stopStream makes the streamer stop (and send nothing more).
+func (p *process) stopStream() { p.stopOnce.Do(func() { close(p.stopCh) }) }
 
 func isClosed(ch chan struct{}) bool {
 	select {
@@ -288,11 +336,28 @@ func isClosed(ch chan struct{}) bool {
 // stream sends the output as it comes to emit, in pieces of at most
 // 8 KiB that end on a character boundary, at most MaxOutputDeltas of
 // them. It stops 100 ms after the process exits (or when the output
-// closes), as Codex's start_streaming_output does, then closes drainedCh.
+// closes), as Codex's start_streaming_output does, or at stopStream,
+// then closes drainedCh.
 func (p *process) stream(emit func([]byte)) {
-	defer close(p.drainedCh)
+	defer func() {
+		close(p.drainedCh)
+		// Drop what is still queued: read sends nothing more.
+		for {
+			select {
+			case _, ok := <-p.chunks:
+				if ok {
+					continue
+				}
+			default:
+			}
+			return
+		}
+	}()
 	remaining := MaxOutputDeltas
 	send := func(b []byte) {
+		if isClosed(p.stopCh) {
+			remaining = 0
+		}
 		if len(b) > 0 && remaining > 0 {
 			remaining--
 			emit(b)
@@ -327,6 +392,8 @@ loop:
 			break loop
 		case <-closed:
 			break loop
+		case <-p.stopCh:
+			return
 		case c, ok := <-p.chunks:
 			if !ok {
 				break loop

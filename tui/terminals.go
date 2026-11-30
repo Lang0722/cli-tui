@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -110,6 +111,24 @@ func (m *model) restoreTerminals(list []protocol.BackgroundTerminal) {
 	}
 }
 
+// forgetGoneTerminals drops, after a replay, the background commands the
+// history started but the backend no longer runs (they died with an
+// earlier backend): no end will come for them.
+func (m *model) forgetGoneTerminals() {
+	for id, c := range m.execByID {
+		if !c.bg || c.done {
+			continue
+		}
+		key := c.processID
+		if key == "" {
+			key = id
+		}
+		if m.terminal(key) == nil {
+			delete(m.execByID, id)
+		}
+	}
+}
+
 // terminalOutput keeps the last lines of a background terminal's output.
 func (m *model) terminalOutput(callID, chunk string) {
 	for _, t := range m.terminals {
@@ -117,13 +136,27 @@ func (m *model) terminalOutput(callID, chunk string) {
 			continue
 		}
 		t.pending += chunk
-		for {
-			i := strings.IndexByte(t.pending, '\n')
-			if i < 0 {
-				break
+		if j := strings.LastIndexByte(t.pending, '\n'); j >= 0 {
+			// Only the last few lines of the chunk can show: look at no
+			// others (a delta holds up to 8 KiB of them).
+			complete := t.pending[:j]
+			t.pending = t.pending[j+1:]
+			var last [bgRecentLines]string
+			n := 0
+			for n < bgRecentLines {
+				i := strings.LastIndexByte(complete, '\n')
+				if l := plainOutputLine(complete[i+1:]); l != "" {
+					last[n] = l
+					n++
+				}
+				if i < 0 {
+					break
+				}
+				complete = complete[:i]
 			}
-			t.addLine(t.pending[:i])
-			t.pending = t.pending[i+1:]
+			for k := n - 1; k >= 0; k-- {
+				t.pushRecent(last[k])
+			}
 		}
 		if len(t.pending) > bgPendingMaxLen {
 			t.pending = t.pending[len(t.pending)-bgPendingMaxLen:]
@@ -141,13 +174,19 @@ func plainOutputLine(s string) string {
 }
 
 func (t *bgTerminal) addLine(l string) {
-	if l = plainOutputLine(l); l == "" {
+	if l = plainOutputLine(l); l != "" {
+		t.pushRecent(l)
+	}
+}
+
+// pushRecent keeps l as the newest of the last bgRecentLines lines.
+func (t *bgTerminal) pushRecent(l string) {
+	if len(t.recent) < bgRecentLines {
+		t.recent = append(t.recent, l)
 		return
 	}
-	t.recent = append(t.recent, l)
-	if n := len(t.recent); n > bgRecentLines {
-		t.recent = append(t.recent[:0:0], t.recent[n-bgRecentLines:]...)
-	}
+	copy(t.recent, t.recent[1:])
+	t.recent[len(t.recent)-1] = l
 }
 
 // recentLines is what /ps shows: the last complete lines and the one
@@ -164,8 +203,34 @@ func (t *bgTerminal) recentLines() []string {
 }
 
 // terminalsSummary is the footer text, "" without background terminals.
+// convos is every conversation of the session: main and its subagent
+// threads (each tracks the terminals its own events started).
+func (m *model) convos() []*convo {
+	out := []*convo{m.mainConvo()}
+	for _, id := range m.agents.order {
+		if t := m.agents.byID[id]; t != nil && id != "" && t.convo != nil && t.convo != out[0] {
+			out = append(out, t.convo)
+		}
+	}
+	if !slices.Contains(out, m.convo) {
+		out = append(out, m.convo)
+	}
+	return out
+}
+
+// sessionTerminals is the session's background terminals, whichever
+// thread is on screen: the backend runs them per session, and /stop
+// stops them all.
+func (m *model) sessionTerminals() []*bgTerminal {
+	var out []*bgTerminal
+	for _, c := range m.convos() {
+		out = append(out, c.terminals...)
+	}
+	return out
+}
+
 func (m *model) terminalsSummary() string {
-	n := len(m.terminals)
+	n := len(m.sessionTerminals())
 	if n == 0 {
 		return ""
 	}
@@ -220,12 +285,18 @@ func (m *model) onTerminalInteraction(e protocol.TerminalInteraction) {
 // flushWait ends a wait streak: its cell goes to the transcript and the
 // status row goes back to what the agent is doing.
 func (m *model) flushWait() {
-	w := m.wait
-	if w == nil {
+	if w := m.wait; w != nil {
+		m.commit(interactionCell{command: w.command})
+	}
+	m.dropWait()
+}
+
+// dropWait ends the wait streak without a cell.
+func (m *model) dropWait() {
+	if m.wait == nil {
 		return
 	}
 	m.wait = nil
-	m.commit(interactionCell{command: w.command})
 	if m.statusHeader == "Waiting for background terminal" {
 		m.statusHeader, m.statusDetail, m.statusDetailOneLine = "Working", "", false
 		m.updateReasoningHeader()
@@ -279,7 +350,7 @@ type psProc struct {
 
 func (m *model) psOutput() Cell {
 	c := psCell{}
-	for _, t := range m.terminals {
+	for _, t := range m.sessionTerminals() {
 		c.procs = append(c.procs, psProc{command: t.command, recent: t.recentLines()})
 	}
 	return c
@@ -289,9 +360,9 @@ func (c psCell) Lines(width int, st *Styles) []Line {
 	if width <= 0 {
 		return nil
 	}
-	out := []Line{L(S("/ps", st.Magenta)), L(S("Background terminals", st.Bold)), {}}
+	out := []Line{L(S("/ps", st.Magenta)).Truncate(width), L(S("Background terminals", st.Bold)).Truncate(width), {}}
 	if len(c.procs) == 0 {
-		return append(out, L(S("  • No background terminals running.", st.Italic)))
+		return append(out, L(S("  • No background terminals running.", st.Italic)).Truncate(width))
 	}
 	const prefix, suffix = "  • ", " [...]"
 	fit := func(pre string, text string, cut bool, style lipgloss.Style) Line {
@@ -351,6 +422,8 @@ func commandSnippet(cmd string) (string, bool) {
 // them at once; their exits still print their "Ran" cells.
 func (m *model) stopTerminals() {
 	m.submit(protocol.CleanBackgroundTerminals{SessionID: m.sessionID})
-	m.terminals, m.wait = nil, nil
+	for _, c := range m.convos() {
+		c.terminals, c.wait = nil, nil
+	}
 	m.commit(infoCell(m.st, "Stopping all background terminals."))
 }

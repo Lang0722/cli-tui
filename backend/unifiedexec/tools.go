@@ -65,7 +65,7 @@ func ParseExecArgs(callID string, args json.RawMessage) (ExecRequest, error) {
 	}
 	r := ExecRequest{CallID: callID, Cmd: *a.Cmd, Workdir: a.Workdir, TTY: a.TTY, Shell: a.Shell, Login: a.Login}
 	if a.YieldTimeMs != nil {
-		r.YieldTime = max(time.Duration(*a.YieldTimeMs)*time.Millisecond, time.Nanosecond) // 0 asks for the minimum
+		r.YieldTime = yieldArg(*a.YieldTimeMs)
 	}
 	if a.MaxOutputTokens != nil {
 		r.MaxOutputTokens = max(*a.MaxOutputTokens, 1)
@@ -89,10 +89,16 @@ func ParseWriteArgs(callID string, args json.RawMessage) (WriteRequest, error) {
 	}
 	r := WriteRequest{CallID: callID, ProcessID: *a.SessionID, Chars: a.Chars}
 	if a.YieldTimeMs != nil {
-		r.YieldTime = max(time.Duration(*a.YieldTimeMs)*time.Millisecond, time.Nanosecond)
+		r.YieldTime = yieldArg(*a.YieldTimeMs)
 	}
 	if a.MaxOutputTokens != nil {
 		r.MaxOutputTokens = max(*a.MaxOutputTokens, 1)
 	}
 	return r, nil
+}
+
+// yieldArg is yield_time_ms as a duration: 0 (or less) asks for the
+// minimum, and a huge value cannot overflow.
+func yieldArg(ms int64) time.Duration {
+	return max(time.Duration(min(ms, maxYieldMs))*time.Millisecond, time.Nanosecond)
 }

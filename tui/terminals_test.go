@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -240,5 +241,128 @@ func TestResumeWithBackgroundTerminal(t *testing.T) {
 	}
 	if len(m.terminals) != 0 {
 		t.Fatal("still listed")
+	}
+}
+
+func transcriptText(m *model) string {
+	var b strings.Builder
+	for _, c := range m.committed {
+		b.WriteString(sanitize(renderLines(detailLines(c, 100, m.st))))
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+// A wait streak is written out before the answer that follows it
+// (Codex's prepare_assistant_message), and dropped on an interrupt.
+func TestWaitStreakAroundAnswers(t *testing.T) {
+	m, _ := agentModel()
+	ev(m, protocol.SessionConfigured{Model: "m", SessionID: "s"})
+	ev(m, protocol.TaskStarted{})
+	ev(m, bgBegin("c1", "1", "make test"))
+	ev(m, protocol.TerminalInteraction{CallID: "c1", ProcessID: "1"})
+	ev(m, protocol.AgentMessageDelta{Delta: "Still running.\n"})
+	ev(m, protocol.AgentMessage{Message: "Still running.\n"})
+	ev(m, protocol.TaskComplete{})
+	tr := transcriptText(m)
+	if w, a := strings.Index(tr, "Waited for background terminal"), strings.Index(tr, "Still running."); w < 0 || a < 0 || w > a {
+		t.Fatalf("transcript:\n%s", tr)
+	}
+
+	ev(m, protocol.TaskStarted{})
+	ev(m, protocol.TerminalInteraction{CallID: "c1", ProcessID: "1"})
+	ev(m, protocol.TurnAborted{Reason: "interrupted"})
+	if m.wait != nil || m.statusHeader == "Waiting for background terminal" {
+		t.Fatal("the wait survived the interrupt")
+	}
+	if n := strings.Count(transcriptText(m), "Waited for background terminal"); n != 1 {
+		t.Fatalf("%d wait cells", n)
+	}
+}
+
+// A "!" command still running when the turn completes is not failed: its
+// end comes later, as a cell of its own.
+func TestShellCommandOutlivesTurn(t *testing.T) {
+	m, _ := agentModel()
+	ev(m, protocol.SessionConfigured{Model: "m", SessionID: "s"})
+	printedPlain(m)
+	ev(m, protocol.TaskStarted{})
+	ev(m, protocol.ExecCommandBegin{CallID: "u1", Command: []string{"bash", "-lc", "sleep 2; echo second"}, Source: protocol.SourceUserShell})
+	ev(m, protocol.TaskComplete{})
+	if out := printedPlain(m); strings.Contains(out, "(no output)") {
+		t.Fatalf("failed at the turn's end:\n%s", out)
+	}
+	ev(m, protocol.ExecCommandEnd{CallID: "u1", Command: []string{"bash", "-lc", "sleep 2; echo second"}, AggregatedOutput: "second\n", Source: protocol.SourceUserShell})
+	out := printedPlain(m)
+	if !strings.Contains(out, "sleep 2; echo second") || !strings.Contains(out, "second") || strings.Contains(out, "You ran \n") {
+		t.Fatalf("late end:\n%s", out)
+	}
+	if len(m.execByID) != 0 {
+		t.Fatalf("still tracked: %v", m.execByID)
+	}
+}
+
+func TestPsNarrow(t *testing.T) {
+	m, _ := agentModel()
+	for _, procs := range [][]psProc{nil, {{command: "npm run dev", recent: []string{"listening on :3000"}}}} {
+		for w := 1; w <= 20; w++ {
+			for _, l := range (psCell{procs: procs}).Lines(w, m.st) {
+				if l.Width() > w {
+					t.Fatalf("width %d: %q", w, l.Plain())
+				}
+			}
+		}
+	}
+}
+
+// A replayed command the backend no longer runs (it died with an earlier
+// backend) is not waited for.
+func TestReplayForgetsGoneTerminal(t *testing.T) {
+	m, _ := agentModel()
+	ev(m, protocol.SessionConfigured{Model: "m", SessionID: "s"})
+	ev(m, protocol.SessionConfigured{Model: "m", SessionID: "s2", Resumed: true,
+		InitialMessages: []protocol.EventMsg{protocol.TaskStarted{}, bgBegin("c9", "9", "npm run dev"), protocol.TaskComplete{}}})
+	if len(m.execByID) != 0 || len(m.terminals) != 0 {
+		t.Fatalf("tracked %v %v", m.execByID, m.terminals)
+	}
+}
+
+// /ps, /stop and the footer are the session's, whichever thread is shown.
+func TestTerminalsFromASubagentView(t *testing.T) {
+	m, be := agentModel()
+	evIn(m, "", protocol.SessionConfigured{Model: "m", SessionID: "s1"})
+	evIn(m, "", protocol.TaskStarted{})
+	evIn(m, "", bgBegin("c1", "1", "npm run dev"))
+	evIn(m, "", protocol.ThreadStarted{ThreadID: "r1", Nickname: "Robie"})
+	m.showThread("r1")
+	if v := plainView(m); !strings.Contains(v, "1 background terminal running") {
+		t.Fatalf("footer in the subagent view:\n%s", v)
+	}
+	printedPlain(m)
+	m.runCommand("ps", "")
+	if out := printedPlain(m); !strings.Contains(out, "• npm run dev") {
+		t.Fatalf("/ps:\n%s", out)
+	}
+	m.runCommand("stop", "")
+	if countOps[protocol.CleanBackgroundTerminals](be) != 1 || len(m.sessionTerminals()) != 0 {
+		t.Fatal("/stop")
+	}
+}
+
+// Only a chunk's last lines are kept, as they would be one by one.
+func TestTerminalOutputLastLines(t *testing.T) {
+	m, _ := agentModel()
+	ev(m, protocol.SessionConfigured{Model: "m", SessionID: "s"})
+	ev(m, protocol.TaskStarted{})
+	ev(m, bgBegin("c1", "1", "seq"))
+	var b strings.Builder
+	for i := range 1000 {
+		fmt.Fprintf(&b, "line %d\n\n", i)
+	}
+	ev(m, protocol.ExecCommandOutputDelta{CallID: "c1", Chunk: b.String() + "part"})
+	ev(m, protocol.ExecCommandOutputDelta{CallID: "c1", Chunk: "ial\n\x1b[1mlast\x1b[0m"})
+	got := m.terminal("1").recentLines()
+	if strings.Join(got, "|") != "line 999|partial|last" {
+		t.Fatalf("%q", got)
 	}
 }

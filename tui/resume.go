@@ -328,6 +328,7 @@ func (m *model) onSessionConfigured(e protocol.SessionConfigured) tea.Cmd {
 	m.commit(h)
 	m.commitForkedFrom(e)
 	m.replay(e.InitialMessages)
+	m.forgetGoneTerminals()
 	if m.lineage != nil {
 		return cmd // lineageDone says what changed instead
 	}
@@ -382,7 +383,7 @@ func (m *model) replay(msgs []protocol.EventMsg) {
 		m.handleEvent(protocol.Event{Msg: msg})
 	}
 	m.finalizeStream("")
-	m.abortActive()
+	m.abortActive(true)
 	m.flushActive(true)
 	m.replaying = false
 	m.running = false
@@ -391,12 +392,19 @@ func (m *model) replay(msgs []protocol.EventMsg) {
 }
 
 // abortActive marks running commands/tools as failed (used on interrupt).
-func (m *model) abortActive() {
+// Background terminals outlive the turn; so does a "!" command still
+// running when a turn completes without an interrupt (interrupted false):
+// its end comes later, as a cell of its own.
+func (m *model) abortActive(interrupted bool) {
 	for _, c := range m.active {
 		switch x := c.(type) {
 		case *execCell:
 			for _, call := range x.calls {
-				if !call.done && !call.bg { // background terminals outlive the turn
+				switch {
+				case call.done || call.bg:
+				case call.user && !interrupted:
+					call.bg = true
+				default:
 					call.done, call.exit = true, 130
 				}
 			}

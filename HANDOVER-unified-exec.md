@@ -21,7 +21,7 @@ interrupts, and the model polls it or types into it with `write_stdin`.
 | `backend/mock/mock.go` (`runShell`, `handle`) | User `!` commands (not unified exec) and the op handlers. |
 | `protocol/terminals.go` | The UI contract: events, ops and their ordering, as a doc comment. |
 | `tui/terminals.go` | What the UI does with them (footer, `/ps`, `/stop`, wait/interaction cells). |
-| Tests | `backend/unifiedexec/unifiedexec_test.go`, `backend/mock/terminals_test.go`, `protocol/terminals_test.go`, `tui/terminals_test.go`, `e2e/basic_test.go` (`TestBackgroundTerminals`, `TestShellCommandInterrupt`). |
+| Tests | `backend/unifiedexec/unifiedexec_test.go`, `backend/unifiedexec/robust_test.go` (the review regressions), `backend/mock/terminals_test.go`, `protocol/terminals_test.go`, `tui/terminals_test.go`, `e2e/basic_test.go` (`TestBackgroundTerminals`, `TestShellCommandInterrupt`). |
 
 ## The contract with the UI
 
@@ -54,12 +54,17 @@ Ops the backend must handle:
 | `clean_background_terminals{session_id}` (`/stop`, `/clean`) | `Manager.CleanAll()`. Their end events follow (exit 137). |
 | `terminate_background_terminal{process_id, session_id}` | `Manager.Terminate(id)`; ignore unknown IDs. |
 | `interrupt` | Cancel the turn's context: a running `Exec`/`WriteStdin` returns `ErrAborted` at once, **the process keeps running**. Send `turn_aborted` as usual. |
-| `shutdown` | `Manager.Close()` for every session (kills everything, waits ≤ 2 s for the end events). |
+| `shutdown` | `Manager.Close()` for every session (kills everything, waits ≤ 2 s for the end events), and cancel running turns and `!` commands. **Do it before your process exits**: commands run in sessions of their own (`setsid`), so they outlive the backend otherwise. An in-process backend needs a synchronous close (the mock's `Backend.Close`, called by `main` after the UI exits); a backend in another process does it on `shutdown` or when its stdin closes. |
 
 Ordering rules the UI relies on: begin before any delta or end of the same
-`call_id`; one end per `call_id`; an end may arrive in any turn or between
-turns. Nothing else is required: the UI copes with an end whose begin it
-never saw (it uses `command` from the end or from its terminal list).
+`call_id`; no delta after the end; one end per `call_id`; an end may
+arrive in any turn or between turns. A tool result that reports an exit
+code is returned after that process's end was sent (the package does
+this), so the cell is complete before the model's answer streams;
+otherwise the UI shows the command as "Started" and prints a second
+"Ran" cell after the answer. Nothing else is required: the UI copes with
+an end whose begin it never saw (it uses `command` from the end or from
+its terminal list).
 
 ## Wiring it into a Go backend (step by step)
 
@@ -77,6 +82,7 @@ The mock does each step; line references are to `backend/mock/terminals.go`.
        Env:    nil,             // default os.Environ(); unifiedexec.Env is added on top
        Events: myEvents{...},   // → protocol events, see step 3
        OnExit: nil,             // optional push hook, see step 5
+       MaxOutputTokens: 0,      // cap on the model's max_output_tokens (Codex: the model's truncation policy)
    })
    ```
 
@@ -111,7 +117,11 @@ The mock does each step; line references are to `backend/mock/terminals.go`.
      (the end event still has all of it), but a blocked `End` keeps that
      process's lock and stalls a `write_stdin` on it.
    Record begin/end in the session history (the mock does; late ends
-   included), not the deltas.
+   included), not the deltas. Cap the output you save (the mock keeps
+   256 KiB of `End.Output`'s 1 MiB): every save and resume pays for it.
+   If you keep a catch-up log for a UI that attaches later, merge a
+   background command's deltas into its last one (they interleave with
+   other events for as long as it runs).
 
 4. **Before each model request** (each sampling step of a turn), take
    `snap := m.Snapshot()` and, when `!snap.Equal(lastSent)`, add
@@ -130,9 +140,10 @@ The mock does each step; line references are to `backend/mock/terminals.go`.
 5. **Push instead of pull (optional).** Codex never tells the model on its
    own that a background command exited. If you want that, set
    `Config.OnExit`: it is called after the end event of a process that
-   outlived its first wait, with `End.Uncollected` true while no call has
-   collected the exit yet. Queue a message for the next turn, or start
-   one. The mock only logs it.
+   outlived its first wait (never for one whose exit `exec_command`
+   itself returned), with `End.Uncollected` true while no call has
+   collected the exit yet: push only those. Queue a message for the next
+   turn, or start one. The mock only logs it.
 
 6. **The ops** (`cleanTerminals`, `terminateTerminal`, `closeTerminals`)
    and `session_configured.background_terminals`
@@ -186,11 +197,13 @@ open`, `exec_command failed: …`.
 ## User `!` commands are different
 
 `shell_command` (the user's `!cmd`) is not unified exec: run it to
-completion (1 h timeout), `source:"user_shell"`, no `process_id`. While a
-turn runs it belongs to that turn (interrupt kills it: exit code -1,
-output `command aborted by user`). **Outside a turn it is a turn of its
-own** (`task_started` … `task_complete`/`turn_aborted`), so Esc can stop
-it. The model gets it on its next request as
+completion (1 h timeout), `source:"user_shell"`, no `process_id`, with
+`command` on the end too. While a turn runs it belongs to that turn:
+the turn's `task_complete` waits for it, and an interrupt kills it (exit
+code -1, output `command aborted by user`). One that arrives while the
+turn is finishing runs right after, as its own turn. **Outside a turn it
+is a turn of its own** (`task_started` … `task_complete`/`turn_aborted`),
+so Esc can stop it. The model gets it on its next request as
 
 ```
 <user_shell_command>
@@ -215,14 +228,85 @@ PTYs (`tty:true` fails off Linux; macOS needs a `/dev/ptmx` variant of
 `pty_linux.go`). History persistence across backend restarts: processes
 die with the backend; on restart `background_terminals` is simply empty.
 
+## Review results (what was checked, fixed, and left)
+
+Two independent reviews of the first version, plus experiments (race
+detector, a random stress run mixing every call, goroutine/fd leak
+counts, injected delays). Fixed, each with a test that fails without the
+fix:
+
+- **Last output lost at exit** (`collect` checked "output closed" after
+  draining without the lock; the final chunk could land in between). The
+  check is now inside the same locked section.
+- **PTY commands that redirect their own stdio were killed** (closing
+  the PTY master on EIO hung up the terminal: SIGHUP, exit 129), and a
+  failed PTY write terminated the process. The master now stays open
+  until the process is released; a failed write only fails the call.
+- **A write into a PTY nobody reads blocked forever**, ignoring the
+  interrupt and holding the process's lock. Writes now poll the context
+  every 50 ms.
+- **`max_output_tokens` / `yield_time_ms` overflow**: huge values from
+  the model panicked `Result.Text` or turned a 300 s poll into 5 s. Both
+  are clamped before multiplying; `Config.MaxOutputTokens` caps the
+  request.
+- **`OnExit` fired for commands whose exit `exec_command` had already
+  returned**, and `Uncollected` could be true for an ID about to vanish.
+  The call's claim now ends in the same locked step as the collection.
+- **Output events after the end event** with a slow listener; **exit
+  results before the end event** (the UI then split one command into
+  "Started" + "Ran" around the answer). Both orders are now guaranteed.
+- **Invalid UTF-8** in `Result.Output`, `End.Output`, `Info.Output` (a
+  protobuf string field would refuse it): converted like Codex's
+  `from_utf8_lossy`.
+- **Performance**: the 1 MiB tail buffer reallocated every ~128 KiB
+  (about 5 allocated bytes per output byte); it is now an amortised ring
+  (no allocation per push), reads are 64 KiB, live chunks are copied
+  only while someone streams them, and `List` copies 4 KiB per process
+  instead of the whole transcript.
+- `/stop` racing a starting command (it survived, and its ID could be
+  reused), a begin without an end when the manager closed mid-start.
+- Mock/UI: quitting left background terminals and `!` commands running;
+  a fresh session with a running terminal could be dropped and become
+  unreachable; `/cd` did not move later commands; a `!` command could
+  outlive its turn and show three cells; the wait cell came after the
+  answer and survived an interrupt; `/ps` overflowed very narrow
+  terminals; `/ps`, `/stop` and the footer were empty in a subagent
+  view; a replayed command whose backend died was waited for forever;
+  up to 1 MiB per command went into the session file; background
+  deltas grew the catch-up log.
+
+Deliberate differences from Codex: output an interrupted call had
+already taken goes back to the next call (Codex drops it); `OnExit` is
+an addition.
+
+Known and left as is:
+
+- The group kill after a process is reaped (`kill(-pgid)`) could in
+  theory hit a new group that reused the ID; Linux does not reuse a
+  PID that is still a live group's ID, so only an emptied group is
+  exposed. Fixing it needs `waitid(WNOWAIT)`.
+- Without a PTY, input other than Ctrl-C is refused (Codex's rule);
+  over a PTY, input past the 4 KiB line buffer of a program in
+  canonical mode is dropped by the kernel.
+- The mock does not record turn boundaries in its history, so on
+  resume a background command's exit can appear inside the replayed
+  turn rather than after it.
+- Exited processes nobody collects keep their buffers (up to 2 MiB) and
+  PTY until collected, pruned, `/stop` or shutdown, as in Codex.
+
 ## Porting to another language
 
 Port `doc.go`'s semantics and the constants at the top of `manager.go`;
 the trickiest parts are `process.collect` (when a call returns: deadline,
 exit + output closed, or 50 ms after exit if a grandchild holds the output
 open), the exit watcher (`Manager.watch`: end event only after the live
-output drained, under the interaction lock) and `headTail`. The tests in
-`unifiedexec_test.go` are the executable spec; port them first.
+output drained, under the interaction lock) and `headTail`. Mind the
+review results above: check "output closed" in the same critical section
+as the drain, keep a PTY master open until the process is released,
+never let a PTY write block without watching the interrupt, and clamp
+the model's numbers before multiplying. The tests in
+`unifiedexec_test.go` and `robust_test.go` are the executable spec; port
+them first.
 
 ## Checking a port
 

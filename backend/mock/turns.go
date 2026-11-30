@@ -3,6 +3,7 @@ package mock
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"context"
@@ -18,6 +19,9 @@ type turn struct {
 	done   chan struct{}
 	images []string
 	skills []protocol.SkillRef // skills mentioned in the prompt
+
+	shells    sync.WaitGroup // the user's "!" commands running in this turn
+	finishing bool           // no "!" joins it any more (guarded by b.mu)
 }
 
 func (t *turn) emit(m protocol.EventMsg) { t.b.send(t.l, "", m) }
@@ -120,11 +124,19 @@ func (t *turn) run(text string) {
 func (t *turn) shell(command string) {
 	defer close(t.done)
 	t.emit(protocol.TaskStarted{ContextWindow: contextWindow, StartedAt: time.Now()})
-	t.b.runShell(t.l, command)
+	t.b.runShell(t.l, command, t)
 	t.finish(t.ctx.Err() == nil)
 }
 
 func (t *turn) finish(ok bool) {
+	// "!" commands the user ran during the turn are part of it: it ends
+	// when they do (an interrupt kills them). One sent from now on waits
+	// for the next turn.
+	t.b.mu.Lock()
+	t.finishing = true
+	t.b.mu.Unlock()
+	t.shells.Wait()
+	ok = ok && t.ctx.Err() == nil
 	// The final event goes out while the turn still owns the session, so
 	// no new turn's TaskStarted can overtake it. Input the UI sends in
 	// response to it (e.g. a queued message) is queued meanwhile and

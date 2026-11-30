@@ -672,6 +672,7 @@ func (m *model) streamSegment(src string) []Line {
 
 func (m *model) streamDelta(d string) {
 	if !m.stream.active {
+		m.flushWait() // Codex's prepare_assistant_message
 		m.flushActive(true)
 		m.stream.active = true
 		m.stream.width = m.width
@@ -828,6 +829,7 @@ func (m *model) finalizeStream(final string) {
 			return
 		}
 		if strings.TrimSpace(final) != "" {
+			m.flushWait()
 			m.flushActive(true)
 			m.commit(agentCell{final})
 			m.turnHasAgent = true
@@ -1069,7 +1071,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.finalizeStream("")
 		// Keep what the running command printed: it most likely explains
 		// the exit. Marked failed, like Codex's finalize_turn.
-		m.abortActive()
+		m.abortActive(true)
 		m.flushActive(true)
 		m.commit(errorCell(m.st, "backend closed the event stream"))
 		return m, m.quit()
@@ -1550,8 +1552,9 @@ func (m *model) endTurn(aborted bool, last string) tea.Cmd {
 	m.hookRuns = nil
 	if aborted {
 		m.finalizeStream("")
+		m.dropWait() // an interrupted wait gets no cell (Codex drops the streak)
 		// Mark anything still running as failed (Codex marks them red).
-		m.abortActive()
+		m.abortActive(true)
 		m.flushActive(true)
 		m.dropTurnPrompts()
 		m.commit(errorCell(m.st, "Conversation interrupted - tell "+m.agent+" what to do differently"))
@@ -1569,7 +1572,7 @@ func (m *model) endTurn(aborted bool, last string) tea.Cmd {
 		m.flushWait()
 		// A call whose end never came (a dropped event) would otherwise
 		// hold every later cell out of scrollback for the whole session.
-		m.abortActive()
+		m.abortActive(false)
 		m.flushActive(true)
 		// A picker still open when the turn completes did not block it (e.g.
 		// the effort step of /model used during the turn), so it stays;

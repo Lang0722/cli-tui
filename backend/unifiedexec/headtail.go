@@ -11,6 +11,10 @@ type headTail struct {
 	head    []byte
 	tail    []byte
 	omitted int
+	// ring backs a full tail: twice its budget, so dropping old bytes
+	// is a reslice and the bytes kept move only once per budget's worth
+	// of output (no allocation per push).
+	ring []byte
 }
 
 func newHeadTail(max int) headTail { return headTail{max: max} }
@@ -52,12 +56,24 @@ func (b *headTail) pushTail(p []byte) {
 		p = p[excess-len(b.tail):]
 		b.tail = b.tail[:0]
 	}
+	if excess > 0 && len(b.tail)+len(p) > cap(b.tail) {
+		// Full and out of room: move what is kept to the ring's start.
+		if b.ring == nil {
+			b.ring = make([]byte, 2*b.tailBudget())
+		}
+		n := copy(b.ring, b.tail)
+		b.tail = b.ring[:n:len(b.ring)]
+	}
 	b.tail = append(b.tail, p...)
 }
 
 // pushBuffer appends a later buffer with the same budget, keeping the
 // summary of the concatenated output (its omission count included).
 func (b *headTail) pushBuffer(o headTail) {
+	if b.total() == 0 && b.max == o.max {
+		*b = o // nothing to keep: take it over (o is not used again)
+		return
+	}
 	b.omitted += o.omitted
 	var overflow []byte
 	if len(b.head) == 0 {

@@ -2,6 +2,7 @@ package unifiedexec
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -34,6 +35,8 @@ const (
 	minProcessID        = 1000                    // session IDs are random in [1000, 100000)
 	maxProcessID        = 100_000                 //
 	endEventWait        = 2 * trailingOutputGrace // Exec waits this long for live output before its end event
+	maxEndWait          = 2 * time.Second         // a call returning an exit waits at most this long for its end event
+	maxYieldMs          = 1 << 40                 // yield_time_ms above this is clamped (before it can overflow)
 )
 
 // Env is set on top of every command's environment: no colors, no
@@ -58,6 +61,10 @@ type Config struct {
 	// MaxPollYield caps how long a poll waits (at least 5 s). Default
 	// 300 s.
 	MaxPollYield time.Duration
+	// MaxOutputTokens caps the max_output_tokens a call may ask for
+	// (Codex caps it at the model's truncation policy). Default: no cap
+	// below the 1 MiB a call collects.
+	MaxOutputTokens int
 	// DisableTTY refuses exec_command with tty=true.
 	DisableTTY bool
 	// Events receives what a UI shows of the processes. May be nil.
@@ -66,6 +73,8 @@ type Config struct {
 	// exec_command call's first wait has exited and its end event was
 	// sent: the hook for a backend that tells its agent when background
 	// work finishes (push) instead of letting it poll (Codex's model).
+	// End.Uncollected tells whether a call has seen the exit yet. It runs
+	// on the watcher's goroutine, without locks held.
 	OnExit func(End)
 }
 
@@ -73,13 +82,14 @@ type Config struct {
 // session) and keeps the ones that are still running, or that exited
 // without the model collecting their output, until a write_stdin call
 // collects them. Processes outlive turns and interrupts: only Terminate,
-// CleanAll and Close stop them.
+// CleanAll, Close and pruning (a 65th process) stop them.
 type Manager struct {
 	cfg Config
 
 	mu       sync.Mutex
 	procs    map[int]*process
 	reserved map[int]bool
+	gen      int // CleanAll's count: an Exec started before one is not stored after it
 	closed   bool
 	watchers sync.WaitGroup
 	nextID   int // deterministic IDs (tests); 0 = random
@@ -204,7 +214,7 @@ func (m *Manager) Exec(ctx context.Context, r ExecRequest) (Result, error) {
 	if r.TTY && m.cfg.DisableTTY {
 		return Result{}, ErrTTYDisabled
 	}
-	id, err := m.allocate()
+	id, gen, err := m.allocate()
 	if err != nil {
 		return Result{}, err
 	}
@@ -219,6 +229,7 @@ func (m *Manager) Exec(ctx context.Context, r ExecRequest) (Result, error) {
 	}
 	select {
 	case <-p.exitedCh:
+	case <-ctx.Done(): // collect returns at once; the command is kept
 	case <-time.After(earlyExitGrace):
 	}
 	m.cfg.Events.Begin(Begin{CallID: p.callID, ProcessID: id, Command: p.command, Cmd: p.cmdline, Cwd: p.cwd, TTY: p.tty})
@@ -227,31 +238,46 @@ func (m *Manager) Exec(ctx context.Context, r ExecRequest) (Result, error) {
 	})
 	start := time.Now()
 	stored := !p.hasExited()
+	var stopped error
 	if stored {
 		p.initial.Store(true)
-		if err := m.store(p, start); err != nil {
+		if stopped = m.store(p, start, gen); stopped != nil {
+			// The manager was closed, or /stop ran, while it started: it
+			// is stopped like the others, and reported as a short command.
 			p.terminate()
-			m.unreserve(id)
-			return Result{}, err
+			stored = false
+			select {
+			case <-p.exitedCh:
+			case <-time.After(maxEndWait):
+			}
 		}
 	}
 	collected, aborted := p.collect(ctx, start.Add(ClampExecYield(r.YieldTime)))
-	p.initial.Store(false)
 	wall := time.Since(start)
 	if !stored {
 		m.finishShort(p, wall)
 		m.unreserve(id)
+		if errors.Is(stopped, ErrClosed) {
+			return Result{}, ErrClosed
+		}
 	}
 	if aborted {
+		if stored {
+			m.mu.Lock()
+			p.initial.Store(false)
+			p.outlived = true
+			m.mu.Unlock()
+		}
 		return Result{CallID: p.callID, WallTime: wall}, ErrAborted
 	}
 	res := m.result(p, collected, wall, r.MaxOutputTokens)
 	if stored {
-		switch st, code := m.refresh(p); st {
+		switch st, code := m.refresh(p, true); st {
 		case alive:
 			res.ProcessID = id
 		case exited:
 			res.ExitCode = &code
+			m.awaitEnd(ctx, p)
 		default:
 			return Result{}, &UnknownProcessError{id}
 		}
@@ -263,24 +289,47 @@ func (m *Manager) Exec(ctx context.Context, r ExecRequest) (Result, error) {
 }
 
 // finishShort sends the end event of a command that exited before it was
-// stored: Exec's own, once its live output is out.
+// stored: Exec's own, once its live output is out (or, when the listener
+// is slow, after the streamer was told to stop: no output event follows
+// the end).
 func (m *Manager) finishShort(p *process, wall time.Duration) {
 	select {
 	case <-p.drainedCh:
 	case <-time.After(endEventWait):
+		p.stopStream()
+		<-p.drainedCh
 	}
 	m.cfg.Events.End(End{CallID: p.callID, ProcessID: p.id, Command: p.command, Cmd: p.cmdline, Cwd: p.cwd,
 		ExitCode: p.exitCode(), Output: p.output(), Duration: wall})
+	close(p.endSent)
 	p.release()
+}
+
+// awaitEnd waits until p's watcher has sent its end event, so that a
+// call reporting the exit returns after the UI heard of it.
+func (m *Manager) awaitEnd(ctx context.Context, p *process) {
+	t := time.NewTimer(maxEndWait)
+	defer t.Stop()
+	select {
+	case <-p.endSent:
+	case <-ctx.Done():
+	case <-t.C:
+	}
 }
 
 func (m *Manager) result(p *process, collected headTail, wall time.Duration, maxTokens int) Result {
 	if maxTokens <= 0 {
 		maxTokens = DefaultOutputTokens
 	}
+	if m.cfg.MaxOutputTokens > 0 {
+		maxTokens = min(maxTokens, m.cfg.MaxOutputTokens)
+	}
+	// More than the collected bytes is no different (and the byte budget
+	// must not overflow).
+	maxTokens = min(maxTokens, OutputMaxBytes/bytesPerToken+1)
 	return Result{
 		CallID: p.callID, ChunkID: chunkID(), WallTime: wall,
-		Output: string(collected.withMarker()), omitted: collected.omitted,
+		Output: strings.ToValidUTF8(string(collected.withMarker()), "\uFFFD"), omitted: collected.omitted,
 		OriginalTokenCount: ApproxTokens(collected.total()), MaxOutputTokens: maxTokens,
 	}
 }
@@ -313,7 +362,12 @@ func (m *Manager) WriteStdin(ctx context.Context, r WriteRequest) (Result, error
 	if !p.acquire(ctx) {
 		return Result{CallID: p.callID, WallTime: time.Since(start)}, ErrAborted
 	}
-	defer p.releaseLock()
+	locked := true
+	defer func() {
+		if locked {
+			p.releaseLock()
+		}
+	}()
 	// It may have been collected or terminated while this call waited.
 	if !m.touch(p) {
 		return Result{}, &UnknownProcessError{r.ProcessID}
@@ -327,12 +381,12 @@ func (m *Manager) WriteStdin(ctx context.Context, r WriteRequest) (Result, error
 		case !p.tty:
 			return Result{}, ErrStdinClosed
 		default:
-			if err := p.write(r.Chars); err != nil {
-				if !p.hasExited() {
-					p.terminate()
-					m.remove(p)
-					return Result{}, err
-				}
+			// A failed write leaves the process alone (Codex terminates
+			// only a process that failed).
+			if err := p.write(ctx, r.Chars); errors.Is(err, ErrAborted) {
+				return Result{CallID: p.callID, WallTime: time.Since(start)}, ErrAborted
+			} else if err != nil {
+				return Result{}, err
 			} else if !sleepCtx(ctx, ttyWriteSettle) {
 				return Result{CallID: p.callID, WallTime: time.Since(start)}, ErrAborted
 			}
@@ -346,7 +400,7 @@ func (m *Manager) WriteStdin(ctx context.Context, r WriteRequest) (Result, error
 		return Result{CallID: p.callID, WallTime: wall}, ErrAborted
 	}
 	res := m.result(p, collected, wall, r.MaxOutputTokens)
-	switch st, code := m.refresh(p); st {
+	switch st, code := m.refresh(p, false); st {
 	case alive:
 		res.ProcessID = p.id
 	case exited:
@@ -360,6 +414,12 @@ func (m *Manager) WriteStdin(ctx context.Context, r WriteRequest) (Result, error
 	}
 	if r.Chars != "" || res.Running() {
 		m.cfg.Events.Interaction(Interaction{CallID: p.callID, ProcessID: p.id, Stdin: r.Chars})
+	}
+	if res.ExitCode != nil {
+		// The watcher sends the end event once this call lets go.
+		locked = false
+		p.releaseLock()
+		m.awaitEnd(ctx, p)
 	}
 	return res, nil
 }
@@ -448,15 +508,16 @@ func (m *Manager) Terminate(id int) bool {
 
 // CleanAll kills every process (Codex's /stop:
 // thread/backgroundTerminals/clean) and reports how many there were.
-// Their end events follow.
+// Their end events follow. A command starting meanwhile is stopped too.
 func (m *Manager) CleanAll() int {
 	m.mu.Lock()
 	ps := make([]*process, 0, len(m.procs))
-	for _, p := range m.procs {
+	for id, p := range m.procs {
 		ps = append(ps, p)
+		delete(m.reserved, id)
 	}
 	clear(m.procs)
-	clear(m.reserved)
+	m.gen++
 	m.mu.Unlock()
 	for _, p := range ps {
 		p.terminate()
@@ -481,23 +542,22 @@ func (m *Manager) Close() {
 
 // The store.
 
-func (m *Manager) allocate() (int, error) {
+func (m *Manager) allocate() (id, gen int, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
-		return 0, ErrClosed
+		return 0, 0, ErrClosed
 	}
 	for {
-		var id int
 		if m.nextID != 0 {
 			id = m.nextID
 			m.nextID++
 		} else {
 			id = minProcessID + rand.IntN(maxProcessID-minProcessID)
 		}
-		if !m.reserved[id] {
+		if !m.reserved[id] && m.procs[id] == nil {
 			m.reserved[id] = true
-			return id, nil
+			return id, m.gen, nil
 		}
 	}
 }
@@ -534,13 +594,19 @@ func (m *Manager) remove(p *process) {
 	}
 }
 
+// errStopped: CleanAll ran while the process started.
+var errStopped = errors.New("stopped while starting")
+
 // store keeps p, pruning one process first when 64 are kept, and starts
-// the watcher that sends its end event.
-func (m *Manager) store(p *process, now time.Time) error {
+// the watcher that sends its end event. gen is allocate's.
+func (m *Manager) store(p *process, now time.Time, gen int) error {
 	m.mu.Lock()
-	if m.closed {
+	if m.closed || gen != m.gen {
 		m.mu.Unlock()
-		return ErrClosed
+		if m.closed {
+			return ErrClosed
+		}
+		return errStopped
 	}
 	pruned := m.pruneLocked()
 	p.lastUsed = now
@@ -565,11 +631,13 @@ func (m *Manager) watch(p *process) {
 	end := End{CallID: p.callID, ProcessID: p.id, Command: p.command, Cmd: p.cmdline, Cwd: p.cwd,
 		ExitCode: p.exitCode(), Output: p.output(), Duration: time.Since(p.started)}
 	m.cfg.Events.End(end)
+	close(p.endSent)
 	m.mu.Lock()
 	end.Uncollected = m.procs[p.id] == p && !p.initial.Load()
+	outlived := p.outlived
 	m.mu.Unlock()
 	<-p.lock
-	if m.cfg.OnExit != nil {
+	if outlived && m.cfg.OnExit != nil {
 		m.cfg.OnExit(end)
 	}
 }
@@ -583,14 +651,21 @@ const (
 )
 
 // refresh is a call's last look at p: an exited process is collected
-// (removed, its session ID freed).
-func (m *Manager) refresh(p *process) (status, int) {
+// (removed, its session ID freed). initial is set for the exec_command
+// call that started p: it ends that call's claim (in the same step, so
+// the watcher sees either the call collecting the exit or p outliving
+// it).
+func (m *Manager) refresh(p *process, initial bool) (status, int) {
 	m.mu.Lock()
+	if initial {
+		p.initial.Store(false)
+	}
 	if m.procs[p.id] != p {
 		m.mu.Unlock()
 		return unknown, 0
 	}
 	if !p.hasExited() {
+		p.outlived = p.outlived || initial
 		m.mu.Unlock()
 		return alive, 0
 	}

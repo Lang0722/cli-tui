@@ -20,7 +20,7 @@ type live struct {
 	f          *sessionFile
 	cancel     context.CancelFunc // the running turn's
 	active     *turn
-	pending    []protocol.UserInput // input received while a turn was running
+	pending    []protocol.Op // input ("!" commands too) received while a turn was running
 	approvals  map[string]chan protocol.ReviewDecision
 	elicits    map[string]chan protocol.ResolveElicitation // by elicitKey (mcp.go)
 	mcpAllowed map[string]bool                             // "server/tool" allowed for this session
@@ -133,7 +133,8 @@ func (l *live) status() string {
 
 // disposable: a session nobody would miss (fresh, idle, never used).
 func (l *live) disposable() bool {
-	return l.f.Meta.Messages == 0 && !l.busy && l.cancel == nil && len(l.agents) == 0 && len(l.pending) == 0
+	return l.f.Meta.Messages == 0 && !l.busy && l.cancel == nil && len(l.agents) == 0 && len(l.pending) == 0 &&
+		(l.term == nil || len(l.term.m.List()) == 0) // its background terminals keep it
 }
 
 // taskKey is what a TaskUpdated is sent for when it changes.
@@ -345,10 +346,19 @@ func (c *catchup) add(m protocol.EventMsg) {
 			return
 		}
 	case protocol.ExecCommandOutputDelta:
-		if p, ok := last.(protocol.ExecCommandOutputDelta); ok && p.CallID == e.CallID && p.Stream == e.Stream {
-			p.Chunk = outputTail(p.Chunk + e.Chunk)
-			c.events[n-1] = p
-			return
+		// Into the command's latest delta, wherever it is: background
+		// terminals write between other events for as long as they run.
+		for i := n - 1; i >= 0; i-- {
+			p, ok := c.events[i].(protocol.ExecCommandOutputDelta)
+			if !ok || p.CallID != e.CallID {
+				continue
+			}
+			if p.Stream == e.Stream {
+				p.Chunk = outputTail(p.Chunk + e.Chunk)
+				c.events[i] = p
+				return
+			}
+			break
 		}
 	case protocol.AgentMessage:
 		c.drop(func(x protocol.EventMsg) bool { _, ok := x.(protocol.AgentMessageDelta); return ok })

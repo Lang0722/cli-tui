@@ -2,11 +2,15 @@ package mock
 
 import (
 	"bytes"
+	"context"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	"agenttui/backend/unifiedexec"
 	"agenttui/protocol"
 )
 
@@ -239,8 +243,14 @@ func TestShellInterrupt(t *testing.T) {
 	mark := w.mark()
 	w.submit(protocol.ShellCommand{Command: "sleep 30"})
 	w.until(is[protocol.ExecCommandBegin], 5*time.Second)
-	if evs := w.since(mark); len(evs) < 2 || !is[protocol.TaskStarted](evs[0]) {
-		t.Fatalf("no turn around the command: %+v", evs)
+	started := false
+	for _, e := range w.since(mark) {
+		if is[protocol.TaskStarted](e) && e.Session == a {
+			started = true
+		}
+		if is[protocol.ExecCommandBegin](e) && !started {
+			t.Fatalf("no turn around the command: %+v", w.since(mark))
+		}
 	}
 	w.submit(protocol.Interrupt{})
 	if !w.until(aborted, 5*time.Second) {
@@ -258,5 +268,132 @@ func TestShellInterrupt(t *testing.T) {
 	}
 	if !strings.Contains(log.String(), "<user_shell_command>\n<command>\necho hi\n</command>\n<result>\nExit code: 0\nDuration: ") {
 		t.Fatalf("log:\n%s", log.String())
+	}
+}
+
+// A "!" command sent during a turn belongs to it: the turn ends after the
+// command does (never with the command still running).
+func TestShellDuringTurnEndsFirst(t *testing.T) {
+	w, _ := newLoggedWatcher(t)
+	a := w.attachedID()
+	mark := w.mark()
+	w.submit(protocol.UserInput{Text: "hello"})
+	w.until(is[protocol.TaskStarted], 5*time.Second)
+	w.submit(protocol.ShellCommand{Command: "sleep 2; echo second"})
+	userEnd := func(e protocol.Event) bool {
+		end, ok := e.Msg.(protocol.ExecCommandEnd)
+		return ok && end.Source == protocol.SourceUserShell
+	}
+	if !w.until(userEnd, 10*time.Second) || !w.until(endOf(a), 10*time.Second) {
+		t.Fatal("no end")
+	}
+	running := map[string]bool{}
+	for _, e := range w.since(mark) {
+		switch x := e.Msg.(type) {
+		case protocol.ExecCommandBegin:
+			if x.Source == protocol.SourceUserShell {
+				running[x.CallID] = true
+			}
+		case protocol.ExecCommandEnd:
+			if x.Source == protocol.SourceUserShell {
+				delete(running, x.CallID)
+				if len(x.Command) == 0 || !strings.Contains(x.AggregatedOutput, "second") {
+					t.Fatalf("end %+v", x)
+				}
+			}
+		case protocol.TaskComplete, protocol.TurnAborted:
+			if len(running) > 0 {
+				t.Fatalf("the turn ended with %v running", running)
+			}
+		}
+	}
+}
+
+// Close stops the turns, "!" commands and background terminals: they run
+// in sessions of their own and would outlive the program.
+func TestCloseStopsEverything(t *testing.T) {
+	w, _ := newLoggedWatcher(t)
+	w.b.mu.Lock()
+	l := w.b.attached
+	w.b.mu.Unlock()
+	m := w.b.execFor(l)
+	r, err := m.Exec(context.Background(), unifiedexec.ExecRequest{CallID: "bg", Cmd: "sleep 4343", YieldTime: 250 * time.Millisecond})
+	if err != nil || !r.Running() {
+		t.Fatalf("%v %+v", err, r)
+	}
+	pid := m.List()[0].PID
+	w.submit(protocol.ShellCommand{Command: "sleep 4344"})
+	w.until(func(e protocol.Event) bool {
+		b, ok := e.Msg.(protocol.ExecCommandBegin)
+		return ok && b.Source == protocol.SourceUserShell
+	}, 5*time.Second)
+	w.b.Close()
+	if !w.until(func(e protocol.Event) bool {
+		end, ok := e.Msg.(protocol.ExecCommandEnd)
+		return ok && end.Source == protocol.SourceUserShell
+	}, 5*time.Second) {
+		t.Fatal("the \"!\" command was not stopped")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for syscall.Kill(pid, 0) == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("the background terminal outlived Close")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// A session left with a background terminal running stays loaded (else
+// nothing could reach the terminal again), even with no message saved.
+func TestSessionWithTerminalIsKept(t *testing.T) {
+	w, _ := newLoggedWatcher(t)
+	w.b.mu.Lock()
+	l := w.b.attached
+	w.b.mu.Unlock()
+	id := l.id()
+	m := w.b.execFor(l)
+	if r, err := m.Exec(context.Background(), unifiedexec.ExecRequest{CallID: "bg", Cmd: "sleep 30", YieldTime: 250 * time.Millisecond}); err != nil || !r.Running() {
+		t.Fatalf("%v %+v", err, r)
+	}
+	w.submit(protocol.SlashCommand{Name: "new"})
+	w.until(func(e protocol.Event) bool {
+		sc, ok := e.Msg.(protocol.SessionConfigured)
+		return ok && sc.SessionID != id
+	}, 5*time.Second)
+	w.b.mu.Lock()
+	kept := w.b.sessions[id] == l
+	w.b.mu.Unlock()
+	if !kept {
+		t.Fatal("the session with a running terminal was dropped")
+	}
+}
+
+// Background output written between other events merges into the
+// command's last delta.
+func TestCatchupMergesInterleavedOutput(t *testing.T) {
+	var c catchup
+	c.add(protocol.ExecCommandBegin{CallID: "a"})
+	c.add(protocol.ExecCommandBegin{CallID: "b"})
+	for range 100 {
+		c.add(protocol.ExecCommandOutputDelta{CallID: "a", Stream: "stdout", Chunk: "x\n"})
+		c.add(protocol.ExecCommandOutputDelta{CallID: "b", Stream: "stdout", Chunk: "y\n"})
+		c.add(protocol.AgentMessageDelta{Delta: "z"})
+	}
+	if n := len(c.events); n != 5 {
+		t.Fatalf("%d events", n)
+	}
+	if d := c.events[2].(protocol.ExecCommandOutputDelta); d.CallID != "a" || d.Chunk != strings.Repeat("x\n", 100) {
+		t.Fatalf("%+v", d)
+	}
+}
+
+func TestCapText(t *testing.T) {
+	s := strings.Repeat("é", 1000) // 2000 bytes
+	got := capText(s, 101)
+	if !strings.HasPrefix(got, strings.Repeat("é", 25)+"\n… (") || !strings.HasSuffix(got, ")\n"+strings.Repeat("é", 25)) || !utf8.ValidString(got) {
+		t.Fatalf("%q", got)
+	}
+	if capText("short", 10) != "short" {
+		t.Fatal("short")
 	}
 }

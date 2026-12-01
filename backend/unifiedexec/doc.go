@@ -40,8 +40,11 @@
 // Codex pulls: nothing is injected into the conversation when a process
 // exits. A process that exits keeps its output until a write_stdin call
 // collects it; the model learns of the exit by polling. To help it, Codex
-// can (feature command_sessions_world_state) add a developer message
-// before each model request, when it changed: Manager.Snapshot().Fragment()
+// can (feature command_sessions_world_state) append a developer-role
+// message to the conversation history (not the system prompt) before each
+// model request, when it changed: Manager.Snapshot().Fragment(). At a
+// turn's start it goes before the user's message; inside a turn after the
+// tool outputs. HANDOVER-unified-exec.md has the details.
 //
 //	<command_sessions>
 //	Current command sessions for this thread (supersedes earlier snapshots). ...

@@ -439,9 +439,11 @@ mock uses it); `protocol/terminals.go` documents the events.
   tail) and truncated to `max_output_tokens` (10 000) for the model.
 - **How the model learns that one finished.** Codex pulls: nothing is added
   to the conversation when a process exits; the model sees the exit when it
-  polls. Before each model request the backend can add a
-  `<command_sessions>` message listing the sessions (`4821: running`,
+  polls. Before each model request the backend can append a
+  `<command_sessions>` developer message to the conversation history (not
+  the system prompt) listing the sessions (`4821: running`,
   `5310: exited; poll to collect`); the mock always does (see its `-log`).
+  Placement details: `HANDOVER-unified-exec.md`.
   A backend that would rather push can use `unifiedexec.Config.OnExit`.
 - **In the UI.** The footer counts them, `1 background terminal running ·
   /ps to view · /stop to close` (after the status row while a turn runs).

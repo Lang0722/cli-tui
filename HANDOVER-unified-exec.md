@@ -129,10 +129,12 @@ The mock does each step; line references are to `backend/mock/terminals.go`.
    other events for as long as it runs).
 
 4. **Before each model request** (each sampling step of a turn), take
-   `snap := m.Snapshot()` and, when `!snap.Equal(lastSent)`, add
-   `snap.Fragment()` as a developer message (`step`). This is Codex's
-   `<command_sessions>` world state, how the model learns that a command it
-   started finished (Codex's feature `command_sessions_world_state`):
+   `snap := m.Snapshot()` and, when `!snap.Equal(lastSent)`, insert
+   `snap.Fragment()` into the conversation history as a **developer
+   message** (`step`). This is Codex's `<command_sessions>` world state,
+   how the model learns that a command it started finished (Codex's
+   feature `command_sessions_world_state`). Where exactly it goes is in
+   [Where the `<command_sessions>` message goes](#where-the-command_sessions-message-goes).
 
    ```
    <command_sessions>
@@ -148,7 +150,9 @@ The mock does each step; line references are to `backend/mock/terminals.go`.
    outlived its first wait (never for one whose exit `exec_command`
    itself returned), with `End.Uncollected` true while no call has
    collected the exit yet: push only those. Queue a message for the next
-   turn, or start one. The mock only logs it.
+   turn, or start one, placed like the `<command_sessions>` message
+   (history, developer role, never the system prompt). The mock only
+   logs it.
 
 6. **The ops** (`cleanTerminals`, `terminateTerminal`, `closeTerminals`)
    and `session_configured.background_terminals`
@@ -185,6 +189,101 @@ Errors (`ToolError`): `aborted by user` texts on interrupt,
 `write_stdin failed: Unknown process id N`, `write_stdin failed: stdin is
 closed for this session; rerun exec_command with tty=true to keep stdin
 open`, `exec_command failed: …`.
+
+## Where the `<command_sessions>` message goes
+
+From Codex: `core/src/context/world_state/command_sessions.rs` (the
+fragment, `role() == "developer"`), `core/src/session/mod.rs`
+(`record_step_world_state_if_changed`,
+`record_context_updates_and_set_reference_context_item`),
+`core/src/session/turn.rs` (call sites), and the scenario test
+`core/tests/suite/scenarios_command_sessions_tests.rs` with its snapshot
+`snapshots/all__suite__scenarios__command_sessions__command_sessions_world_state.snap`,
+which shows every request's input.
+
+**Role and place.** It is a **message in the conversation history with
+role `developer`** (an item of the Responses API `input`). Its content is
+one text part: `snap.Fragment()` exactly, tags included. It is:
+
+- **not the system prompt**: the base instructions (`instructions`) stay
+  the same all session;
+- **not a user message**: the user did not write it, and Codex matches it
+  back by role (`developer`) and tag when it compacts or trims history;
+- **not part of a tool result**: the `exec_command`/`write_stdin` output
+  is unchanged (`Result.Text()`).
+
+**Appended and kept.** It is appended once and stays in history like any
+other item, so later requests carry it as part of the history. It is
+never edited or removed in place. A newer snapshot is appended after it,
+and its text says it supersedes the earlier ones.
+
+**When.** Compute it before every model request of the thread (each
+sampling step). Append it only when it differs from the last one
+appended (`!snap.Equal(lastSent)`), then set `lastSent = snap`. Nothing
+is added while it stays the same.
+
+- **Start of a conversation (or a rebuilt one).** The first snapshot
+  (`None.` when there is nothing) is part of the initial context, before
+  the first user message. Codex merges it with the other developer
+  context of that moment (the permissions instructions) into one
+  developer message, as its own text part.
+- **Start of a turn.** It goes after the existing history and **before the
+  user's new message** (Codex records the context updates, then the
+  input).
+- **Inside a turn.** It goes **after the tool calls and their outputs** of
+  the previous step, right before the next request.
+
+Simplified from Codex's scenario (one thread; `…` is the fixed first line):
+
+```
+developer  <base instructions …>                        ← initial context
+developer  [<command_sessions>…None.</command_sessions>, <permissions …>]
+user       <environment_context …>
+user       Start the command and print only its output.  ← request 1
+assistant  exec_command {"cmd": "…", "yield_time_ms": 250}
+tool       Process running with session ID 1000 …
+developer  <command_sessions>…1000: running</command_sessions>
+                                                         ← request 2
+user       Keep the command running.                     ← request 3 (no change: nothing added)
+developer  <command_sessions>…1000: exited; poll to collect</command_sessions>
+user       Check the command after it exits.             ← a later turn
+assistant  write_stdin {"session_id": 1000, "chars": ""}
+tool       Process exited with code 7 …
+developer  <command_sessions>…None.</command_sessions>   ← collected: gone
+```
+
+**Per thread.** Each thread (main, each subagent) has its own snapshot,
+its own `lastSent`, and puts its own messages in its own history.
+
+**`write_stdin` not offered.** If a request's tools do not include
+`write_stdin`, set `snap.PollingUnavailable = true` before comparing and
+rendering. The text then says so, and the sessions stay listed.
+
+**Resume, restart, compaction.**
+- Save `lastSent` with the session; Codex records it in the rollout. A
+  resumed session then does not repeat a snapshot the model already has.
+- The live processes decide, not the saved snapshot. After a backend
+  restart the old processes are gone, so the first request appends
+  `None.` (or the new ones), which replaces the stale IDs in the history.
+- When history is compacted or rebuilt, put the current snapshot back
+  into the new initial context: Codex restores it after compaction.
+
+**APIs without a `developer` role.** For example, Anthropic Messages has
+only a top-level `system` and user/assistant turns. Even then, do not
+put it into the system prompt:
+- it changes during a turn, and a changed system prompt invalidates the
+  prompt cache of the whole conversation;
+- the model would lose where it happened relative to the tool results.
+
+Send the same text as a **user-role text block at the same position**:
+- inside a turn: in the user message that carries the `tool_result`
+  blocks, after them (tool results must come first in that message);
+- at a turn start: in the user's message, before their text.
+
+Say once in the system prompt that `<command_sessions>` blocks come from
+the harness, not from the user. With Chat Completions, use a `developer`
+message at that position (`system` for models without the developer
+role).
 
 ## Subagents: one manager per thread
 

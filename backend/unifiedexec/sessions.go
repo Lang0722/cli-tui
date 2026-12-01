@@ -54,7 +54,8 @@ func (s CommandSessions) Equal(o CommandSessions) bool {
 	return s.Omitted == o.Omitted && s.PollingUnavailable == o.PollingUnavailable && slices.Equal(s.Sessions, o.Sessions)
 }
 
-// Fragment is the developer message:
+// Fragment is the text of the developer message, appended to the
+// conversation history (not the system prompt) before a request:
 //
 //	<command_sessions>
 //	Current command sessions for this thread (supersedes earlier snapshots). ...

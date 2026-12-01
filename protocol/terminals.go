@@ -53,7 +53,8 @@ package protocol
 // The model learns that a background command finished by polling it;
 // nothing is added to the conversation when it exits (Codex). A backend
 // may tell it before each request which sessions exist (Codex's
-// <command_sessions> message; unifiedexec.Manager.Snapshot), or push the
+// <command_sessions> developer message in the history;
+// unifiedexec.Manager.Snapshot), or push the
 // exit (unifiedexec.Config.OnExit): that is between the backend and its
 // model, not part of this protocol.
 //

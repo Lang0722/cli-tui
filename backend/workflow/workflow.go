@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -69,6 +70,29 @@ type AgentRequest struct {
 	// restarts an agent that stays silent longer than its stall timeout.
 	// Optional, and only read when a stall timeout is set.
 	Heartbeat func()
+}
+
+// Instructions is the whole prompt for an agent that can only answer in
+// text: Prompt, then, when the call has a Schema, how to answer (one JSON
+// value that fits it) and what was wrong with the previous attempt. The
+// engine finds the JSON in AgentResult.Text and validates it.
+//
+// A harness with a stricter way to get structured output, such as a final
+// tool call whose input schema is Schema, should use Prompt, Schema and
+// Feedback directly and return the value in AgentResult.Output.
+func (r AgentRequest) Instructions() string {
+	if len(r.Schema) == 0 {
+		return r.Prompt
+	}
+	var b strings.Builder
+	b.WriteString(r.Prompt)
+	b.WriteString("\n\nWhen you are done, end with your answer as a single JSON value that matches this JSON Schema, and nothing after it:\n")
+	b.Write(r.Schema)
+	if r.Feedback != "" {
+		b.WriteString("\n\nYour previous answer was not accepted: ")
+		b.WriteString(r.Feedback)
+	}
+	return b.String()
 }
 
 // AgentResult is what an agent produced.

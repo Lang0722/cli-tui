@@ -78,6 +78,7 @@ func (x *execution) run() {
 		result  goja.Value
 		err     error
 		settled bool
+		main    *goja.Promise // the script's own promise
 	)
 	defer func() {
 		if p := recover(); p != nil {
@@ -103,12 +104,40 @@ func (x *execution) run() {
 		return
 	}
 	fn, _ := goja.AssertFunction(fnVal)
+	// A promise that rejects with nobody listening (an async helper that
+	// was not awaited) would otherwise vanish without a trace.
+	unhandled := map[*goja.Promise]bool{}
+	x.vm.SetPromiseRejectionTracker(func(p *goja.Promise, op goja.PromiseRejectionOperation) {
+		if op == goja.PromiseRejectionReject {
+			unhandled[p] = true
+		} else {
+			delete(unhandled, p)
+		}
+	})
+	defer func() {
+		if x.ctx.Err() != nil || x.fatal != nil {
+			return // halted: what was cut off is not the script's mistake
+		}
+		n := 0
+		for p := range unhandled {
+			if p == main {
+				continue // that is the run's own error
+			}
+			if n++; n <= 3 {
+				x.jsLog("Unhandled rejection in the script: " + x.describe(p.Result()))
+			}
+		}
+		if n > 3 {
+			x.jsLog(fmt.Sprintf("… and %d more unhandled rejections", n-3))
+		}
+	}()
 	pv, rerr := fn(goja.Undefined())
 	if rerr != nil {
 		err, settled = x.scriptError(rerr), x.ctx.Err() == nil || x.fatal != nil
 		return
 	}
 	promise, ok := pv.Export().(*goja.Promise)
+	main = promise
 	if !ok {
 		err, settled = errors.New("workflow: the script did not run as an async function"), true
 		return
@@ -191,6 +220,12 @@ func (x *execution) describe(v goja.Value) string {
 	}
 	msg := v.String()
 	if o, ok := v.(*goja.Object); ok {
+		if strings.HasPrefix(msg, "[object ") {
+			// throw { code: 7 }: show the object, not "[object Object]".
+			if b, err := o.MarshalJSON(); err == nil && len(b) > 2 {
+				msg = "the script threw " + preview(string(b), 400)
+			}
+		}
 		if st := o.Get("stack"); st != nil && !goja.IsUndefined(st) {
 			for _, line := range strings.Split(st.String(), "\n") {
 				line = strings.TrimSpace(line)
@@ -749,6 +784,8 @@ func (x *execution) resultJSON(v goja.Value) json.RawMessage {
 			return json.RawMessage(s.String())
 		}
 	}
+	// A cycle, a BigInt or a function: there is no JSON for it.
+	x.jsLog("The script's return value is not JSON (a cycle, a BigInt or a function?): its text form was kept instead.")
 	b, _ := json.Marshal(v.String())
 	return b
 }

@@ -85,6 +85,9 @@ When the working directory changes, call `eng.SetProjectDir`.
   and, when it does not fit, calls `Spawn` again with `req.Attempt`
   raised and `req.Feedback` saying what was wrong (up to
   `Config.SchemaAttempts`, 5). Put `Feedback` in the retry's prompt.
+  A harness whose agents can only answer in text can pass
+  `req.Instructions()` as the prompt: it is `Prompt` plus the schema, how
+  to answer, and the feedback.
 - **`req.Options`** are the `agent()` options the engine does not read
   itself (`model`, and whatever else the harness wants to support).
 - **`req.Started(threadID)`** tells the engine which thread runs the
@@ -210,7 +213,8 @@ return { audits }
   `parallel(list)`, `pipeline(items, ...stages)`, `phase(title)`,
   `log(message)`, `args`.
 - `meta` must be the first statement and a pure literal.
-- No `import`, `require`, timers, console, file or network access.
+- No `import`, `require`, timers, file or network access. `console.log`
+  is `log`.
 - Limits (all in `Config`): 16 agents at once per run, 1,000 `agent()`
   calls per execution, 4,096 items per `parallel`/`pipeline` call. Over
   the fan-out limit the call throws (the script can catch it); over the

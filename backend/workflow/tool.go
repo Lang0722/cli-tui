@@ -140,7 +140,7 @@ The first statement exports the metadata, as a plain literal with no variables o
       phases: [{ title: 'Find' }, { title: 'Audit' }, { title: 'Report' }],   // optional
     }
 
-The rest is the body of an async function: use await at the top level, and return the value that should come back to you as the result. There are no modules (no import, no require), no file or network access, no timers and no console.
+The rest is the body of an async function: use await at the top level, and return the value that should come back to you as the result. There are no modules (no import, no require), no file or network access and no timers. console.log is the same as log().
 
 ## API
 

@@ -459,10 +459,10 @@ for (const f of [() => Date.now(), () => new Date(), () => Date(), () => Math.ra
   try { f(); out.push('ran') } catch (e) { out.push(e.message.includes('not available')) }
 }
 const d = new Date(86400000)
-out.push(d.getUTCDate(), d instanceof Date, Date.UTC(1970, 0, 2), typeof require, typeof setTimeout, typeof console, typeof __agent)
+out.push(d.getUTCDate(), d instanceof Date, Date.UTC(1970, 0, 2), typeof require, typeof setTimeout, typeof console.log, typeof __agent)
 return out
 `)
-	eq(t, result(t, st), []any{true, true, true, true, 2, true, 86400000, "undefined", "undefined", "undefined", "undefined"})
+	eq(t, result(t, st), []any{true, true, true, true, 2, true, 86400000, "undefined", "undefined", "function", "undefined"})
 }
 
 // gate blocks chosen prompts until released.

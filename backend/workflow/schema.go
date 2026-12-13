@@ -12,6 +12,14 @@ import (
 
 // compileSchema prepares an agent() schema option for validation.
 func compileSchema(raw json.RawMessage) (*jsonschema.Resolved, error) {
+	// The library takes any string as a type and then matches nothing:
+	// "int" or "bool" would cost every call all of its attempts.
+	var doc any
+	if json.Unmarshal(raw, &doc) == nil {
+		if err := checkTypes(doc, "schema"); err != nil {
+			return nil, err
+		}
+	}
 	var s jsonschema.Schema
 	if err := json.Unmarshal(raw, &s); err != nil {
 		return nil, fmt.Errorf("schema is not a JSON Schema: %v", err)
@@ -21,6 +29,57 @@ func compileSchema(raw json.RawMessage) (*jsonschema.Resolved, error) {
 		return nil, fmt.Errorf("schema is not a JSON Schema: %v", err)
 	}
 	return rs, nil
+}
+
+var schemaTypes = map[string]bool{"object": true, "array": true, "string": true, "number": true, "integer": true, "boolean": true, "null": true}
+
+// checkTypes rejects type names JSON Schema does not have, anywhere in a
+// schema. Keywords whose values are data, not schemas, are not entered.
+func checkTypes(v any, path string) error {
+	switch v := v.(type) {
+	case []any:
+		for i, el := range v {
+			if err := checkTypes(el, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+				return err
+			}
+		}
+	case map[string]any:
+		bad := func(name any) error {
+			return fmt.Errorf("%s: type %q is not a JSON Schema type (object, array, string, number, integer, boolean, null)", path, fmt.Sprint(name))
+		}
+		switch t := v["type"].(type) {
+		case string:
+			if !schemaTypes[t] {
+				return bad(t)
+			}
+		case []any:
+			for _, name := range t {
+				if s, ok := name.(string); !ok || !schemaTypes[s] {
+					return bad(name)
+				}
+			}
+		}
+		for k, sub := range v {
+			switch k {
+			case "enum", "const", "default", "examples", "required", "type":
+				continue
+			case "properties", "patternProperties", "$defs", "definitions", "dependentSchemas":
+				// A map of names to schemas: a name may be "type".
+				if m, ok := sub.(map[string]any); ok {
+					for name, s := range m {
+						if err := checkTypes(s, path+"."+k+"."+name); err != nil {
+							return err
+						}
+					}
+				}
+				continue
+			}
+			if err := checkTypes(sub, path+"."+k); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // structured returns the agent's answer as JSON that fits the schema:

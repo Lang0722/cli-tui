@@ -27,6 +27,17 @@ type MetaPhase struct {
 	Detail string `json:"detail,omitempty"`
 }
 
+// UnmarshalJSON also takes a bare string as the title.
+func (p *MetaPhase) UnmarshalJSON(data []byte) error {
+	var title string
+	if json.Unmarshal(data, &title) == nil {
+		*p = MetaPhase{Title: title}
+		return nil
+	}
+	type plain MetaPhase
+	return json.Unmarshal(data, (*plain)(p))
+}
+
 // Script is a parsed workflow script.
 type Script struct {
 	Source string
@@ -221,7 +232,7 @@ func evalMeta(lit string) (Meta, error) {
 	}
 	dec := json.NewDecoder(strings.NewReader(v.String()))
 	if err := dec.Decode(&meta); err != nil {
-		return meta, fmt.Errorf("meta: name and description must be strings, phases a list of { title, detail? }: %v", err)
+		return meta, errors.New("meta: name and description must be strings, and phases a list of { title, detail? }")
 	}
 	return meta, nil
 }
@@ -244,6 +255,7 @@ const prelude = `(function () {
     return new RealDate(...a);
   }
   GuardedDate.prototype = RealDate.prototype;
+  RealDate.prototype.constructor = GuardedDate;
   GuardedDate.UTC = RealDate.UTC;
   GuardedDate.parse = RealDate.parse;
   GuardedDate.now = function () { throw new Error('Date.now()' + why); };
@@ -269,9 +281,24 @@ const prelude = `(function () {
     native.phase(title);
   };
 
-  g.log = function log(...parts) {
-    native.log(parts.map((p) => (typeof p === 'string' ? p : JSON.stringify(p))).join(' '));
+  // show words a value for a log line. It never throws: a cycle or a
+  // BigInt in a log call must not fail the run.
+  const show = (p) => {
+    if (typeof p === 'string') return p;
+    if (p instanceof Error) return String(p);
+    try {
+      const s = JSON.stringify(p);
+      return s === undefined ? String(p) : s;
+    } catch (e) {
+      return String(p);
+    }
   };
+  g.log = function log(...parts) {
+    native.log(parts.map(show).join(' '));
+  };
+  // Models write console.log out of habit: it is log().
+  g.console = {};
+  for (const k of ['log', 'info', 'debug', 'warn', 'error', 'trace']) g.console[k] = g.log;
 
   // parallel([thunk | promise | value, ...]) or parallel(a, b, ...): runs
   // them together and resolves to their results in order. An item that

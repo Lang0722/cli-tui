@@ -120,10 +120,16 @@ func (a *subagent) label() string {
 // spawn registers a thread of turn t's session and starts its first
 // task, prompt.
 func (t *turn) spawn(nick, role, path, prompt string, script func(a *subagent, ctx context.Context) (string, bool)) *subagent {
-	b, parent := t.b, t.ctx
+	return t.b.spawnAgent(t.l, t.ctx, nick, role, path, prompt, script)
+}
+
+// spawnAgent registers a thread of session l and starts its first task,
+// prompt. Cancelling parent (the turn or the workflow agent it works for)
+// interrupts that task.
+func (b *Backend) spawnAgent(l *live, parent context.Context, nick, role, path, prompt string, script func(a *subagent, ctx context.Context) (string, bool)) *subagent {
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &subagent{id: fmt.Sprintf("019a%04x-7c1e-7a10-9d2b-%012x", agentSeq.Add(1), time.Now().UnixNano()&0xffffffffffff),
-		nick: nick, role: role, path: path, b: b, l: t.l, inputs: make(chan string, 4), done: make(chan struct{}), ctx: ctx, close: cancel}
+		nick: nick, role: role, path: path, b: b, l: l, inputs: make(chan string, 4), done: make(chan struct{}), ctx: ctx, close: cancel}
 	b.mu.Lock()
 	model := b.model
 	b.mu.Unlock()
@@ -134,10 +140,10 @@ func (t *turn) spawn(nick, role, path, prompt string, script func(a *subagent, c
 	}
 	a.started = st
 	b.mu.Lock()
-	t.l.agents[a.id] = a
-	t.l.agentOrder = append(t.l.agentOrder, a.id)
+	l.agents[a.id] = a
+	l.agentOrder = append(l.agentOrder, a.id)
 	b.mu.Unlock()
-	t.emit(st) // saved, so resumed history keeps the agent's name
+	b.send(l, "", st) // saved, so resumed history keeps the agent's name
 	go func() {
 		a.result = a.task(parent, prompt, func(ctx context.Context) (string, bool) { return script(a, ctx) })
 		close(a.done)

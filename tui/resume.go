@@ -278,6 +278,7 @@ func (m *model) onSessionConfigured(e protocol.SessionConfigured) tea.Cmd {
 	m.forkedFrom, m.sessionReady = sanitizeLine(e.ForkedFrom), true
 	m.hookRuns = nil
 	m.restoreTerminals(e.BackgroundTerminals) // the backend's list is the truth
+	m.restoreWorkflows(e.Workflows)
 	// A /cd or /fork is answered with the session as it continues.
 	defer m.lineageDone()
 	m.permissions, m.approvalMode = sanitizeLine(e.Permissions), sanitizeLine(e.ApprovalMode)

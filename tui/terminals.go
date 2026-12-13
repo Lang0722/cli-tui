@@ -246,11 +246,20 @@ func (m *model) terminalsSummary() string {
 // terminalsFooter is the row shown in place of the status row while no
 // status row is drawn.
 func (m *model) terminalsFooter(w int) []Line {
-	s := m.terminalsSummary()
-	if s == "" || w < 4 {
+	if w < 4 {
 		return nil
 	}
-	return []Line{{}, L(Sp(takeWidth("  "+s, w), &m.st.Dim))}
+	var out []Line
+	// Workflows belong to the session, so they show on every thread.
+	for _, s := range []string{m.terminalsSummary(), m.workflowsSummary()} {
+		if s != "" {
+			out = append(out, L(Sp(takeWidth("  "+s, w), &m.st.Dim)))
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return append([]Line{{}}, out...)
 }
 
 // --- terminal interactions -----------------------------------------------

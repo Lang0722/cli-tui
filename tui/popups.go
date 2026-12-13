@@ -57,6 +57,7 @@ var DefaultCommands = []Command{
 	{Name: "stop", Description: "stop all background terminals", Local: true, DuringTask: true},
 	{Name: "clean", Description: "stop all background terminals", Local: true, Alias: true, DuringTask: true},
 	{Name: "subagents", Description: "switch between this session's subagents", Local: true, DuringTask: true},
+	{Name: "workflows", Description: "watch, pause, resume, stop and save workflow runs", Local: true, DuringTask: true},
 	{Name: "quit", Description: "exit the app", Local: true, DuringTask: true},
 	{Name: "exit", Description: "exit the app", Local: true, Alias: true, DuringTask: true},
 }

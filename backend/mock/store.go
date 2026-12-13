@@ -252,7 +252,8 @@ func replayable(m protocol.EventMsg) bool {
 		protocol.ExecCommandEnd, protocol.PatchApplyBegin, protocol.PatchApplyEnd,
 		protocol.PlanUpdate, protocol.ToolCallBegin, protocol.ToolCallEnd,
 		protocol.TokenCount, protocol.Error, protocol.Warning, protocol.BackgroundEvent,
-		protocol.TurnAborted, protocol.CollabToolCall, protocol.SubAgentActivity, protocol.ThreadStarted:
+		protocol.TurnAborted, protocol.CollabToolCall, protocol.SubAgentActivity, protocol.ThreadStarted,
+		protocol.WorkflowUpdated: // only status changes are sent through send (workflows.go)
 		return true
 	}
 	return false

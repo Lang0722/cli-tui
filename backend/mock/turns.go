@@ -97,6 +97,8 @@ func (t *turn) run(text string) {
 		ok = t.backgroundDemo()
 	case containsAny(lower, "check", "status", "poll") && t.b.hasTerminals(t.l):
 		ok = t.checkTerminals()
+	case containsAny(lower, "workflow"):
+		ok = t.workflowDemo(text)
 	case containsAny(lower, "subagent", "agents", "helpers"):
 		ok = t.agentsDemo()
 	case containsAny(lower, "delegate", "reviewer"):
@@ -186,6 +188,7 @@ const tryList = "- **chat** about anything: I answer with markdown\n" +
 	"- say **demo** (or *fix*, *edit*): explore files, propose a patch, ask to run tests\n" +
 	"- say **background** (or *dev server*): real commands that keep running after the turn; then **check** on them; `/ps`, `/stop`\n" +
 	"- say **mcp**: real MCP servers: a docs search, then the tracker files an issue (approval, then its form); `mcp call server.tool {json}` runs any tool; `/mcp` lists them\n" +
+	"- say **workflow** (or *large workflow*): a script fans the work out over many agents in the background; `/workflows` to watch, pause, resume, stop or save it\n" +
 	"- say **error** to see an error\n" +
 	"- `/resume` to switch to a saved conversation, `/new` to start over\n" +
 	"- quit and run `agenttui resume --last` to come back to this one"

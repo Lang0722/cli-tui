@@ -178,6 +178,10 @@ type SessionConfigured struct {
 	// processes (terminals.go), so that a UI attaching to it (or resuming
 	// it in a backend that kept them) shows them in its footer and /ps.
 	BackgroundTerminals []BackgroundTerminal `json:"background_terminals,omitempty"`
+	// Workflows are the session's workflow runs as they are now, most
+	// recently started first (see workflows.go). The UI's own list of
+	// runs starts from them.
+	Workflows []WorkflowRun `json:"workflows,omitempty"`
 }
 
 // TaskStarted marks the beginning of a turn.

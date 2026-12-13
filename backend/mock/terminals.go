@@ -199,6 +199,14 @@ func (b *Backend) Close() {
 			}
 		}
 		b.mu.Unlock()
+		// Running workflows are paused: their journals let the next
+		// start resume them. Bounded, like everything at shutdown.
+		closed := make(chan struct{})
+		go func() { b.wf.Close(); b.wfBatch.Flush(); close(closed) }()
+		select {
+		case <-closed:
+		case <-time.After(2 * time.Second):
+		}
 		b.closeTerminals()
 		b.closeMcp()
 	})

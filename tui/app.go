@@ -231,7 +231,8 @@ type model struct {
 
 	// /hooks (hooks.go)
 	hooksView   *hooksBrowser
-	hooksWanted bool // a list_hooks is waiting for its answer
+	wf          wfState // dynamic workflows (workflows.go)
+	hooksWanted bool    // a list_hooks is waiting for its answer
 	hooksGen    int
 
 	// /cd or /fork waiting for the backend (lineage.go)
@@ -1173,7 +1174,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		if m.pager == nil && len(m.approvals) == 0 && len(m.elicits) == 0 && len(m.selections) == 0 && m.picker == nil && m.surface == nil && m.skills.view == nil && m.hooksView == nil && m.center == nil && m.keymapUI == nil && m.agents.picker == nil && !m.awaitingList && !m.awaitingResume && !m.forking() {
+		if m.pager == nil && len(m.approvals) == 0 && len(m.elicits) == 0 && len(m.selections) == 0 && m.picker == nil && m.surface == nil && m.skills.view == nil && m.hooksView == nil && m.wf.view == nil && m.center == nil && m.keymapUI == nil && m.agents.picker == nil && !m.awaitingList && !m.awaitingResume && !m.forking() {
 			if p, ok := pastedImagePath(msg.Content); ok {
 				m.composer.AttachImage(p)
 			} else {
@@ -1302,6 +1303,10 @@ func (m *model) handleEvent(ev protocol.Event) tea.Cmd {
 		m.onHookCompleted(e)
 	case protocol.SkillsList:
 		m.onSkillsList(e)
+	case protocol.WorkflowUpdated:
+		m.onWorkflowUpdated(e)
+	case protocol.WorkflowList:
+		m.onWorkflowList(e)
 	case protocol.CollabToolCall:
 		if c := m.collabRow(e); c != nil {
 			// Codex flushes the answer stream before a collab row.
@@ -1741,7 +1746,7 @@ func (m *model) keyContexts() []string {
 			return []string{"list"}
 		}
 		return []string{"editor"}
-	case len(m.selections) > 0, m.picker != nil, m.surface != nil, m.skills.view != nil, m.hooksView != nil, m.agents.picker != nil:
+	case len(m.selections) > 0, m.picker != nil, m.surface != nil, m.skills.view != nil, m.hooksView != nil, m.agents.picker != nil, m.wf.view != nil:
 		return []string{"list"}
 	case m.awaitingList || m.awaitingResume, m.forking():
 		return nil
@@ -1846,6 +1851,9 @@ func (m *model) dispatchKey(k tea.KeyPressMsg, act string) tea.Cmd {
 	}
 	if m.agents.picker != nil {
 		return m.handleAgentPickerKey(k, act)
+	}
+	if m.wf.view != nil {
+		return m.handleWorkflowKey(k, act)
 	}
 	if m.forking() {
 		// The composer is hidden until the fork exists (its draft is kept).
@@ -2374,6 +2382,8 @@ func (m *model) runCommand(name, args string) tea.Cmd {
 		return m.openKeymapUI(args)
 	case "subagents":
 		return m.openAgentPicker()
+	case "workflows":
+		return m.openWorkflows()
 	case "resume":
 		if args != "" {
 			return m.requestResume(args)
@@ -2627,6 +2637,8 @@ func (m *model) inlineView() tea.View {
 		bottom = append(bottom, m.hooksView.Lines(w, st)...)
 	} else if m.agents.picker != nil {
 		bottom = append(bottom, m.agentPickerLines(w)...)
+	} else if m.wf.view != nil {
+		bottom = append(bottom, m.workflowLines(w, max(8, m.height-len(bottom)-2))...)
 	} else if m.keymapUI != nil {
 		bottom = append(bottom, m.keymapLines(w, m.height-len(bottom)-2)...)
 	} else if m.awaitingList || m.awaitingResume {
@@ -2758,6 +2770,9 @@ func (m *model) statusLines(w int) []Line {
 	if s := m.terminalsSummary(); s != "" {
 		// Codex: the background terminal count goes after the interrupt
 		// hint while the status row shows (the footer row otherwise).
+		l = append(l, Sp(" · "+s, &st.Dim))
+	}
+	if s := m.workflowsSummary(); s != "" {
 		l = append(l, Sp(" · "+s, &st.Dim))
 	}
 	if h := m.hookStatus(); h != "" {

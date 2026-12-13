@@ -80,6 +80,7 @@ and you keep chatting. The built-in mock agent reacts to keywords:
 | `error` | an error event |
 | `background` / `dev server` | background terminals: a dev server that keeps running and a test run that finishes after the turn (its `• Ran` cell then appears by itself); see the footer, `/ps` and `/stop` |
 | `check` / `poll` (with terminals running) | the agent polls them (`Waiting for background terminal`) and reports which are still running |
+| `workflow` (`large workflow` for 41 agents) | a dynamic workflow: the agent writes a script that fans work out over many subagents and runs it in the background; watch the footer, then `/workflows` (Enter opens the run, `p` pauses, `r` resumes, `s` saves it as a slash command) |
 | `exec [tty] [yield=MS] cmd`, `poll ID [yield=MS]`, `write ID text` | call the agent's `exec_command` / `write_stdin` tools directly (`write 1234 hello\n`, `write 1234 \x03`); the reply is the tool result the model sees |
 | `!ls -la` | a real shell command you run ("You ran"); outside a turn it is a turn of its own, so Esc stops it |
 | `$` | the skill popup; pick one (e.g. `$repo-scout map the code`) and the agent reads its `SKILL.md` and follows it |
@@ -169,6 +170,8 @@ stdout → {"id":"1","msg":{"type":"agent_message_delta","delta":"Sure"}}
 | `list_tasks{limit}` | the agent command center opens (← on an empty prompt, or `/agents`), and again with 10 more for each "Show more"; reply with `task_list`. Enter on a task sends `resume_session`. |
 | `list_mcp_servers` | `/mcp` or `/mcp verbose`; reply with `mcp_server_list` (the UI waits 10 s). `/mcp login <name>` is sent as `slash_command{name:"mcp",args:"login <name>"}`. |
 | `resolve_elicitation{server_name,request_id,action,content?,persist?}` | answers an `elicitation_request`: `action` is `accept`, `decline` or `cancel` (Esc). `content` is the accepted form's answers by property name, in the schema's order (strings and booleans); `persist` is `session` or `always` for "Allow for this session" / "Always allow". |
+| `list_workflows{run_id?}` | `/workflows` opens (the session's runs and the saved workflows), or a run is opened (`run_id`: that run's agents and log too); reply with `workflow_list`. See [Dynamic workflows](#dynamic-workflows). |
+| `workflow_control{run_id,action,scope?}` | a key in `/workflows`: `action` is `pause`, `resume`, `stop`, `restart`, `save` (`scope` `user` or `project`) or `forget` |
 | `set_hook_enabled{key,enabled}` / `trust_hooks{keys}` | a hook toggled or trusted in `/hooks`; persist it (report failures with `error`, e.g. `Failed to update hook config: …`) |
 | `shutdown` | UI exit |
 
@@ -210,6 +213,8 @@ began), which the elapsed time counts from.
 | `mcp_server_list{servers:[{name,status?,auth?,tools?:[{name,title?,description?}],resources?:[{name,title?,uri}],resource_templates?:[{name,title?,uri_template}]}]}` | the `/mcp` output (`🔌  MCP Tools`, one `• name: status (N tools)` row each, sorted by name; `/mcp verbose` adds auth, tools, resources and templates). `status` is `connected`, `starting`, `auth_required`, `failed`, `not_started`, `disabled` or `cancelled`; `auth` is `unsupported`, `not_logged_in`, `bearer_token`, `oauth` or `unknown`. |
 | `mcp_startup_update{server,status,error?}` | MCP server startup (`starting`, then `ready`, `failed` or `cancelled`): `Booting MCP server: x` / `Starting MCP servers (1/3): y, z` in the status row. Messages typed meanwhile are queued until every server finished. Failures print `⚠ error`; at the end `⚠ MCP startup incomplete (failed: …)` and, for cancelled ones, `⚠ MCP startup interrupted. The following servers were not initialized: …`. Not tied to a session. |
 | `elicitation_request{server_name,request_id,message,requested_schema?,kind?,tool_params?,persist?}` | an MCP server asks the user; see [MCP servers](#mcp-servers). Belongs in the attach catch-up while pending. |
+| `workflow_updated{run,agents?,reset?,logs?,warning?}` | a workflow run changed: a transcript row when its status changes (`• Started workflow name`, `• Workflow name completed`, …), the footer line and the `/workflows` view otherwise. `agents` are the rows that changed. See [Dynamic workflows](#dynamic-workflows). |
+| `workflow_list{runs,saved?,run_id?,agents?,logs?}` | answers `list_workflows` |
 | `token_count` | `N% context left` (or `NK used`) |
 | `error` / `warning` / `background_event` | `■` red, `⚠`, dim `•` |
 | `stream_error` | a transient detail line under the status row |
@@ -290,14 +295,14 @@ the overlay shows ⇧enter or ⌃j accordingly.
 
 Local slash commands: `/status`, `/diff` (opens a pager), `/transcript`,
 `/resume`, `/copy`, `/export [file]`, `/clear`, `/cd [path]`, `/pwd`, `/fork [name]`,
-`/mention`, `/skills`, `/hooks`, `/agents`, `/statusline`, `/title`, `/keymap`, `/ps`, `/stop` (`/clean`), `/subagents`, `/quit`. The other built-in
+`/mention`, `/skills`, `/hooks`, `/agents`, `/statusline`, `/title`, `/keymap`, `/ps`, `/stop` (`/clean`), `/workflows`, `/subagents`, `/quit`. The other built-in
 commands, and the ones the backend advertises, are sent as `slash_command`.
 An unknown `/name` is not sent: like Codex it prints
 `Unrecognized command '/name'` and keeps the draft (paths such as
 `/usr/bin/x` and text starting with a space are sent as prompts).
 While a task runs, `/model`, `/approvals`, `/diff`, `/status`, `/copy`,
 `/pwd`, `/mention`, `/skills`, `/hooks`, `/agents`, `/transcript`, `/statusline`, `/title`,
-`/ps`, `/stop`, `/subagents` and `/quit` still work; the rest wait for the turn to end.
+`/ps`, `/stop`, `/workflows`, `/subagents` and `/quit` still work; the rest wait for the turn to end.
 
 ## Skills
 
@@ -462,6 +467,76 @@ mock uses it); `protocol/terminals.go` documents the events.
 - **Porting it to a real backend:** see
   [HANDOVER-unified-exec.md](HANDOVER-unified-exec.md) (the UI contract,
   wiring steps, exact model-facing texts, and the review results).
+
+## Dynamic workflows
+
+For work that fans out over many items, the agent can write a *workflow*:
+a JavaScript script that starts subagents and decides from their results
+what to start next (the design of Claude Code's dynamic workflows).
+`backend/workflow` is a complete engine for a Go backend (the mock uses
+it); `protocol/workflows.go` documents the events.
+
+```js
+export const meta = { name: 'audit-packages', description: 'Audit every package', phases: [{ title: 'Find' }, { title: 'Audit' }] }
+
+// PACKAGES and FINDINGS are JSON Schemas, declared in the script.
+phase('Find')
+const found = await agent('List the Go packages of this repository.', { schema: PACKAGES })
+phase('Audit')
+const audits = await pipeline(found.packages,
+  (pkg) => agent('Audit ' + pkg + ' for unchecked errors.', { label: pkg, schema: FINDINGS }),
+  (audit, pkg) => audit.findings.length ? agent('Verify these findings in ' + pkg + ': ' + JSON.stringify(audit.findings), { schema: FINDINGS }) : audit)
+return { audits }
+```
+
+- **The script API.** `agent(prompt, {schema?, label?, phase?, timeoutMs?,
+  stallMs?})` starts one subagent and resolves to its final text, to the
+  parsed and validated value when a JSON Schema is given, or to `null`
+  when it failed. `parallel(list)` runs thunks side by side;
+  `pipeline(items, ...stages)` sends each item through the stages on its
+  own; `phase(title)` and `log(message)` feed the progress view; `args`
+  is the caller's input. The script has no imports, files, network or
+  timers.
+- **The engine is independent of the UI and the protocol.** It needs one
+  thing from a harness, `Spawner.Spawn(ctx, AgentRequest) (AgentResult,
+  error)`, which runs a subagent. Scripts run in process on
+  [goja](https://github.com/dop251/goja), a JavaScript interpreter in
+  pure Go.
+- **Limits.** 16 agents run at once per run and the rest queue in script
+  order; 1,000 `agent()` calls per run; 4,096 items per `parallel` or
+  `pipeline` call; one warning when a run passes 25 agents. Output that
+  does not fit its schema is asked for again, up to 5 times.
+- **Pause, resume, restart.** Every finished agent is written to the
+  run's journal. A resume runs the script again from the top and answers
+  the calls it recognises from the journal, so only unfinished work runs.
+  That needs deterministic scripts: `Date.now()`, `new Date()` and
+  `Math.random()` throw. Runs are on disk and survive a restart of the
+  backend (they come back paused). A failed run can be resumed with a
+  corrected script.
+- **In the UI.** The run goes on in the background while you keep
+  working. The transcript gets a row when it starts and when it ends,
+  the footer shows `workflow audit-packages running · 5/8 agents ·
+  /workflows to view`, and the agent reports the result in a turn of its
+  own. `/workflows` lists the session's runs and the saved workflows:
+  Enter opens a run (phases with progress bars, one row per agent, the
+  log), Enter on an agent shows that agent's transcript, and `p` pauses,
+  `r` resumes, `x` stops, `R` restarts (asked twice), `s` / `S` save the
+  script for the user or the project, `f` forgets the run (asked twice).
+- **Saved workflows** are `<name>.js` files, in `.agenttui/workflows` of
+  the project or in the user's folder, and each is a slash command:
+  `/audit-packages some args`.
+- **Not a sandbox.** The script cannot reach files or the network because
+  the runtime has no such functions; it is not isolated against a script
+  that uses CPU or memory without end (stopping the run interrupts it).
+- **Compared with Claude Code:** the script API, limits, background
+  runs, resume and saved workflows are covered. There is no input from
+  the user in the middle of a run (Claude Code has none either), and
+  prompt-cache sharing between agents and usage budgets are left to the
+  harness.
+- **Porting it to a real backend:** see
+  [HANDOVER-workflows.md](HANDOVER-workflows.md) (the `Spawner`, the tool
+  definition and authoring guide for the model, events, result delivery,
+  and the resume rules).
 
 ## Directories, forks and hooks
 
@@ -757,6 +832,9 @@ snapshots.
   "Ran" cells, `Waiting for background terminal`, the wait and interaction
   transcript cells, `/ps`, `/stop` (`/clean`), and the reference
   `backend/unifiedexec` (exec_command, write_stdin, `<command_sessions>`).
+- **Dynamic workflows** (after Claude Code, not Codex): the reference
+  `backend/workflow` engine, transcript rows, the footer line and
+  `/workflows`.
 - **Subagents:** collab and activity rows, per-thread transcripts,
   `/subagents`, Alt+←/→, cross-thread approvals, parent-owned threads,
   the running-agents feed.
@@ -824,6 +902,8 @@ go test ./...
     session, the issue form with its validation, Esc cancel, messages
     held during `/reload-mcp`, and `examples/mcp_server.py` configured in
     config.toml;
+  - workflows: a run started by the agent, `/workflows`, pause and
+    resume with reused agents, save, and the saved slash command;
   - layout: the composer stays on the last row after turns, approvals,
     `/resume` inside a session and closing `/keymap`;
   - the stdio backend (`examples/echo_agent.py`).
@@ -834,14 +914,15 @@ go test ./...
 ## Layout
 
 ```
-protocol/        backend contract + JSONL codec (protocol.go, sessions.go, interaction.go, skills.go, lineage.go, hooks.go, tasks.go, mcp.go, terminals.go, wire.go)
+protocol/        backend contract + JSONL codec (protocol.go, sessions.go, interaction.go, skills.go, lineage.go, hooks.go, tasks.go, mcp.go, terminals.go, workflows.go, wire.go)
 config/          settings file (TOML)
-backend/mock     scripted demo agent: sessions, demo history, pickers, rewind, skills, /cd, /fork, hooks, tasks, MCP servers, background terminals, real "!" commands
+backend/mock     scripted demo agent: sessions, demo history, pickers, rewind, skills, /cd, /fork, hooks, tasks, MCP servers, background terminals, workflows, real "!" commands
 backend/unifiedexec  Codex's unified exec: exec_command / write_stdin tools, background processes (PTY or pipes), output limits, <command_sessions>
+backend/workflow  dynamic workflows: the script runtime (goja), agent / parallel / pipeline, limits, journal and resume, saved workflows, the model's tool and guide
 backend/mcpconn  [mcp_servers] config, stdio and HTTP transports and error reasons for the official MCP Go SDK
 backend/stdio    subprocess adapter (any language)
 tui/             the UI (app, cells, exec, diff, markdown, highlight, composer, popups,
-                 approval, interaction, pager, printer, resume, surfaces, keymap, agents, skills, lineage, hooks, center, mcp, terminals)
+                 approval, interaction, pager, printer, resume, surfaces, keymap, agents, skills, lineage, hooks, center, mcp, terminals, workflows)
 cmd/agenttui     entry point
 e2e/             end-to-end tests: the real binary in tmux, driven by keystrokes
 examples/        echo_agent.py reference backend, mcp_server.py stdio MCP server

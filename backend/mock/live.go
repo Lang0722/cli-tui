@@ -278,6 +278,7 @@ func (b *Backend) configuredLocked(l *live) protocol.SessionConfigured {
 		Permissions: mode.permissions, ApprovalMode: mode.approval,
 		ForkedFrom: l.f.ForkedFrom, ForkedFromTitle: l.f.ForkedFromTitle,
 		BackgroundTerminals: backgroundTerminalsLocked(l),
+		Workflows:           b.workflowRuns(l.id()),
 	}
 	if l.f.Meta.Cwd != "" {
 		sc.Cwd = l.f.Meta.Cwd

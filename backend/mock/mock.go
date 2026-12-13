@@ -21,6 +21,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"agenttui/backend/workflow"
 	"agenttui/protocol"
 )
 
@@ -47,6 +48,8 @@ type Backend struct {
 	mcp       mcpState            // MCP servers (mcp.go)
 	log       io.Writer           // Options.Log
 	answers   map[string]answerWait
+	wf        *workflow.Engine  // dynamic workflows (workflows.go)
+	wfBatch   *workflow.Batcher // its events, a few batches a second
 
 	// sessions are the loaded sessions (live.go); attached is the one the
 	// UI shows. sendMu orders every event send against attaching.
@@ -95,6 +98,9 @@ func NewWithOptions(dir string, opts Options) (*Backend, error) {
 	if err := b.initMcp(opts); err != nil {
 		return nil, err
 	}
+	if err := b.initWorkflows(dir); err != nil {
+		return nil, err
+	}
 	if b.store.empty() {
 		if err := seedDemo(&b.store, cwd); err != nil {
 			return nil, fmt.Errorf("seed demo sessions in %s: %w", dir, err)
@@ -107,7 +113,7 @@ func NewWithOptions(dir string, opts Options) (*Backend, error) {
 	// A fresh session: announce its id now, so the UI knows which listed
 	// task is the one on screen (command center, /status).
 	b.attach(b.fresh(), false)
-	b.notice(protocol.SlashCommands{Commands: mockCommands})
+	b.notice(protocol.SlashCommands{Commands: b.commands()})
 	b.startMcp(b.startableMcp()...)
 	return b, nil
 }
@@ -435,6 +441,10 @@ func (b *Backend) handle(op protocol.Op) {
 		b.cleanTerminals(op.SessionID, op.ThreadID)
 	case protocol.TerminateBackgroundTerminal:
 		b.terminateTerminal(op.SessionID, op.ThreadID, op.ProcessID)
+	case protocol.ListWorkflows:
+		b.listWorkflows(op)
+	case protocol.WorkflowControl:
+		b.workflowControl(op)
 	case protocol.Shutdown:
 		b.Close()
 		b.notice(protocol.ShutdownComplete{})
@@ -638,6 +648,15 @@ func (b *Backend) slash(op protocol.SlashCommand) {
 	case "standup":
 		b.notice(protocol.BackgroundEvent{Message: "(mock) /standup is a command the backend advertised with slash_commands"})
 	default:
+		// A saved workflow runs as /name.
+		for _, w := range b.wf.Saved() {
+			if w.Name == op.Name {
+				if l := b.attachedAs(op.SessionID, "/"+op.Name); l != nil {
+					b.runSaved(l, op.Name, op.Args)
+				}
+				return
+			}
+		}
 		b.notice(protocol.Warning{Message: "/" + op.Name + " is not implemented by the mock backend"})
 	}
 }

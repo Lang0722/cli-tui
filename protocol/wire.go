@@ -34,10 +34,11 @@ func init() {
 		StreamError{}, ShutdownComplete{}, SessionList{}, SessionTitle{}, UserMessage{}, SelectionRequest{},
 		ThreadStarted{}, ThreadClosed{}, CollabToolCall{}, SubAgentActivity{}, SessionUpdated{}, SlashCommands{}, SkillsList{}, HooksList{}, HookStarted{}, HookCompleted{}, TaskList{}, TaskUpdated{},
 		McpServerList{}, McpStartupUpdate{}, ElicitationRequest{}, TerminalInteraction{},
+		WorkflowUpdated{}, WorkflowList{},
 	} {
 		eventTypes[m.eventType()] = reflect.TypeOf(m)
 	}
-	for _, o := range []Op{UserInput{}, Interrupt{}, ExecApproval{}, PatchApproval{}, SlashCommand{}, Shutdown{}, ListSessions{}, ResumeSession{}, ShellCommand{}, SelectionResponse{}, Rewind{}, ListSkills{}, SetSkillEnabled{}, ChangeDirectory{}, ForkSession{}, ListHooks{}, SetHookEnabled{}, TrustHooks{}, ListTasks{}, ListMcpServers{}, ResolveElicitation{}, CleanBackgroundTerminals{}, TerminateBackgroundTerminal{}} {
+	for _, o := range []Op{UserInput{}, Interrupt{}, ExecApproval{}, PatchApproval{}, SlashCommand{}, Shutdown{}, ListSessions{}, ResumeSession{}, ShellCommand{}, SelectionResponse{}, Rewind{}, ListSkills{}, SetSkillEnabled{}, ChangeDirectory{}, ForkSession{}, ListHooks{}, SetHookEnabled{}, TrustHooks{}, ListTasks{}, ListMcpServers{}, ResolveElicitation{}, CleanBackgroundTerminals{}, TerminateBackgroundTerminal{}, ListWorkflows{}, WorkflowControl{}} {
 		opTypes[o.opType()] = reflect.TypeOf(o)
 	}
 }

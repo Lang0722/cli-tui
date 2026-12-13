@@ -110,6 +110,10 @@ func OpSession(op Op) string {
 		return o.SessionID
 	case ForkSession:
 		return o.SessionID
+	case ListWorkflows:
+		return o.SessionID
+	case WorkflowControl:
+		return o.SessionID
 	}
 	return ""
 }
@@ -152,6 +156,12 @@ func ForSession(op Op, id string) Op {
 		o.SessionID = id
 		return o
 	case ForkSession:
+		o.SessionID = id
+		return o
+	case ListWorkflows:
+		o.SessionID = id
+		return o
+	case WorkflowControl:
 		o.SessionID = id
 		return o
 	}

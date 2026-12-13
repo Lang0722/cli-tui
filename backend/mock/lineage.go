@@ -38,6 +38,9 @@ func (b *Backend) changeDir(l *live, cwd string) {
 	if err != nil {
 		b.notice(protocol.Warning{Message: "could not save the session: " + err.Error()})
 	}
+	// Project workflows are the new directory's.
+	b.wf.SetProjectDir(workflowProjectDir(cwd))
+	b.notice(protocol.SlashCommands{Commands: b.commands()})
 	b.attach(l, true)
 }
 

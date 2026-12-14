@@ -213,7 +213,7 @@ began), which the elapsed time counts from.
 | `mcp_server_list{servers:[{name,status?,auth?,tools?:[{name,title?,description?}],resources?:[{name,title?,uri}],resource_templates?:[{name,title?,uri_template}]}]}` | the `/mcp` output (`🔌  MCP Tools`, one `• name: status (N tools)` row each, sorted by name; `/mcp verbose` adds auth, tools, resources and templates). `status` is `connected`, `starting`, `auth_required`, `failed`, `not_started`, `disabled` or `cancelled`; `auth` is `unsupported`, `not_logged_in`, `bearer_token`, `oauth` or `unknown`. |
 | `mcp_startup_update{server,status,error?}` | MCP server startup (`starting`, then `ready`, `failed` or `cancelled`): `Booting MCP server: x` / `Starting MCP servers (1/3): y, z` in the status row. Messages typed meanwhile are queued until every server finished. Failures print `⚠ error`; at the end `⚠ MCP startup incomplete (failed: …)` and, for cancelled ones, `⚠ MCP startup interrupted. The following servers were not initialized: …`. Not tied to a session. |
 | `elicitation_request{server_name,request_id,message,requested_schema?,kind?,tool_params?,persist?}` | an MCP server asks the user; see [MCP servers](#mcp-servers). Belongs in the attach catch-up while pending. |
-| `workflow_updated{run,agents?,reset?,logs?,warning?}` | a workflow run changed: a transcript row when its status changes (`• Started workflow name`, `• Workflow name completed`, …), the footer line and the `/workflows` view otherwise. `agents` are the rows that changed. See [Dynamic workflows](#dynamic-workflows). |
+| `workflow_updated{run,transition?,agents?,reset?,logs?,warning?}` | a workflow run changed: a transcript row when `transition` is set (its status changed: `• Started workflow name`, `• Workflow name completed`, …), the footer line and the `/workflows` view otherwise. `agents` are the rows that changed. See [Dynamic workflows](#dynamic-workflows). |
 | `workflow_list{runs,saved?,run_id?,agents?,logs?}` | answers `list_workflows` |
 | `token_count` | `N% context left` (or `NK used`) |
 | `error` / `warning` / `background_event` | `■` red, `⚠`, dim `•` |
@@ -474,7 +474,9 @@ For work that fans out over many items, the agent can write a *workflow*:
 a JavaScript script that starts subagents and decides from their results
 what to start next (the design of Claude Code's dynamic workflows).
 `backend/workflow` is a complete engine for a Go backend (the mock uses
-it); `protocol/workflows.go` documents the events.
+it), `backend/workflow/wfproto` connects it to the protocol, and
+`protocol/workflows.go` documents the events. It has been tested with
+scripted agents only: no real model has written a script for it yet.
 
 ```js
 export const meta = { name: 'audit-packages', description: 'Audit every package', phases: [{ title: 'Find' }, { title: 'Audit' }] }
@@ -508,11 +510,13 @@ return { audits }
   does not fit its schema is asked for again, up to 5 times.
 - **Pause, resume, restart.** Every finished agent is written to the
   run's journal. A resume runs the script again from the top and answers
-  the calls it recognises from the journal, so only unfinished work runs.
-  That needs deterministic scripts: `Date.now()`, `new Date()` and
-  `Math.random()` throw. Runs are on disk and survive a restart of the
-  backend (they come back paused). A failed run can be resumed with a
-  corrected script.
+  the calls it recognises from the journal, up to the first call that
+  has to run for real; from there on agents run. So a half-done fan-out
+  keeps its finished items. That needs deterministic scripts:
+  `Date.now()`, `new Date()` and `Math.random()` throw. Runs are on disk
+  and survive a restart of the backend (they come back paused), and two
+  programs can share the folder: a run executes in one of them. A failed
+  run can be resumed with a corrected script.
 - **In the UI.** The run goes on in the background while you keep
   working. The transcript gets a row when it starts and when it ends,
   the footer shows `workflow audit-packages running · 5/8 agents ·
@@ -918,7 +922,7 @@ protocol/        backend contract + JSONL codec (protocol.go, sessions.go, inter
 config/          settings file (TOML)
 backend/mock     scripted demo agent: sessions, demo history, pickers, rewind, skills, /cd, /fork, hooks, tasks, MCP servers, background terminals, workflows, real "!" commands
 backend/unifiedexec  Codex's unified exec: exec_command / write_stdin tools, background processes (PTY or pipes), output limits, <command_sessions>
-backend/workflow  dynamic workflows: the script runtime (goja), agent / parallel / pipeline, limits, journal and resume, saved workflows, the model's tool and guide
+backend/workflow  dynamic workflows: the script runtime (goja), agent / parallel / pipeline, limits, journal and resume, saved workflows, the model's tool and guide; wfproto connects it to the protocol
 backend/mcpconn  [mcp_servers] config, stdio and HTTP transports and error reasons for the official MCP Go SDK
 backend/stdio    subprocess adapter (any language)
 tui/             the UI (app, cells, exec, diff, markdown, highlight, composer, popups,

@@ -75,11 +75,11 @@ func TestBridge(t *testing.T) {
 	if runs := Runs(e, "s2"); len(runs) != 0 {
 		t.Fatalf("s2 sees %+v", runs)
 	}
-	if l := List(e, "s2", protocol.ListWorkflows{RunID: st.ID}); len(l.Runs) != 0 || l.RunID != "" || len(l.Agents) != 0 {
+	if l := List(e, workflow.Caller{Owner: "s2"}, protocol.ListWorkflows{RunID: st.ID}); len(l.Runs) != 0 || l.RunID != "" || len(l.Agents) != 0 {
 		t.Fatalf("s2 lists %+v", l)
 	}
 	for _, action := range []string{protocol.WorkflowPause, protocol.WorkflowStop, protocol.WorkflowRestart, protocol.WorkflowSave, protocol.WorkflowForget} {
-		if _, err := Control(e, "s2", protocol.WorkflowControl{RunID: st.ID, Action: action}, nil); err == nil || !strings.Contains(err.Error(), "workflow "+action+": ") {
+		if _, err := Control(e, workflow.Caller{Owner: "s2"}, protocol.WorkflowControl{RunID: st.ID, Action: action}, nil); err == nil || !strings.Contains(err.Error(), "workflow "+action+": ") {
 			t.Fatalf("s2 %s: %v", action, err)
 		}
 	}
@@ -91,7 +91,7 @@ func TestBridge(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	var list protocol.WorkflowList
 	for {
-		list = List(e, "s1", protocol.ListWorkflows{RunID: st.ID})
+		list = List(e, workflow.Caller{Owner: "s1"}, protocol.ListWorkflows{RunID: st.ID})
 		if len(list.Agents) == 2 && list.Agents[1].ThreadID != "" || time.Now().After(deadline) {
 			break
 		}
@@ -103,31 +103,31 @@ func TestBridge(t *testing.T) {
 	}
 
 	// Pause, then actions that do not apply.
-	if _, err := Control(e, "s1", protocol.WorkflowControl{RunID: st.ID, Action: protocol.WorkflowPause}, nil); err != nil {
+	if _, err := Control(e, workflow.Caller{Owner: "s1"}, protocol.WorkflowControl{RunID: st.ID, Action: protocol.WorkflowPause}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := wait(t, e, st.ID); got.Status != workflow.StatusPaused {
 		t.Fatalf("status %s", got.Status)
 	}
-	if _, err := Control(e, "s1", protocol.WorkflowControl{RunID: st.ID, Action: protocol.WorkflowPause}, nil); err == nil {
+	if _, err := Control(e, workflow.Caller{Owner: "s1"}, protocol.WorkflowControl{RunID: st.ID, Action: protocol.WorkflowPause}, nil); err == nil {
 		t.Fatal("pausing a paused run: no error")
 	}
-	if _, err := Control(e, "s1", protocol.WorkflowControl{RunID: st.ID, Action: "explode"}, nil); err == nil || !strings.Contains(err.Error(), `unknown action "explode"`) {
+	if _, err := Control(e, workflow.Caller{Owner: "s1"}, protocol.WorkflowControl{RunID: st.ID, Action: "explode"}, nil); err == nil || !strings.Contains(err.Error(), `unknown action "explode"`) {
 		t.Fatalf("%v", err)
 	}
 
 	// Save: the workflow is a slash command now.
-	out, err := Control(e, "s1", protocol.WorkflowControl{RunID: st.ID, Action: protocol.WorkflowSave, Scope: "project"}, nil)
+	out, err := Control(e, workflow.Caller{Owner: "s1"}, protocol.WorkflowControl{RunID: st.ID, Action: protocol.WorkflowSave, Scope: "project"}, nil)
 	if err != nil || out.Saved == nil || out.Saved.Name != "two-steps" || out.Saved.Scope != workflow.ScopeProject || !out.Relist {
 		t.Fatalf("save: %+v %v", out, err)
 	}
-	if cmds := Commands(e); len(cmds) != 1 || cmds[0].Name != "two-steps" || !cmds[0].AvailableDuringTask || !IsCommand(e, "two-steps") || IsCommand(e, "nope") {
+	if cmds := Commands(e, ""); len(cmds) != 1 || cmds[0].Name != "two-steps" || !cmds[0].AvailableDuringTask || !IsCommand(e, "", "two-steps") || IsCommand(e, "", "nope") {
 		t.Fatalf("commands %+v", cmds)
 	}
 
 	// Resume finishes it; the result is in the converted run.
 	close(hold)
-	if _, err := Control(e, "s1", protocol.WorkflowControl{RunID: st.ID, Action: protocol.WorkflowResume}, nil); err != nil {
+	if _, err := Control(e, workflow.Caller{Owner: "s1"}, protocol.WorkflowControl{RunID: st.ID, Action: protocol.WorkflowResume}, nil); err != nil {
 		t.Fatal(err)
 	}
 	done := Run(wait(t, e, st.ID))
@@ -135,8 +135,21 @@ func TestBridge(t *testing.T) {
 		t.Fatalf("done %+v", done)
 	}
 
+	// Its outcome is owed to the model until the harness says it was given.
+	if un := Unreported(e, "s1"); len(un) != 1 || un[0].ID != st.ID || len(Unreported(e, "s2")) != 0 || !Owns(e, "s1") || Owns(e, "s2") {
+		t.Fatalf("unreported %+v", un)
+	}
+	if err := e.MarkReported(st.ID); err != nil || len(Unreported(e, "s1")) != 0 {
+		t.Fatalf("still unreported: %v", err)
+	}
+	// What is kept in the history is the transition alone.
+	rec := Recorded(protocol.WorkflowUpdated{Run: done, Transition: true, Reset: true, Agents: []protocol.WorkflowAgent{{Seq: 1}}, Logs: []string{"x"}})
+	if !rec.Transition || rec.Reset || rec.Agents != nil || rec.Logs != nil || rec.Run.ID != st.ID {
+		t.Fatalf("recorded %+v", rec)
+	}
+
 	// The saved command, with its args.
-	st2, err := StartCommand(e, "s1", "two-steps", "  other  ")
+	st2, err := StartCommand(e, workflow.Caller{Owner: "s1"}, "two-steps", "  other  ")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +162,7 @@ func TestBridge(t *testing.T) {
 
 	// Restart goes on in the background; forget removes the run.
 	late := make(chan error, 1)
-	if _, err := Control(e, "s1", protocol.WorkflowControl{RunID: st2.ID, Action: protocol.WorkflowRestart}, func(err error) { late <- err }); err != nil {
+	if _, err := Control(e, workflow.Caller{Owner: "s1"}, protocol.WorkflowControl{RunID: st2.ID, Action: protocol.WorkflowRestart}, func(err error) { late <- err }); err != nil {
 		t.Fatal(err)
 	}
 	deadline = time.Now().Add(5 * time.Second)
@@ -170,7 +183,7 @@ func TestBridge(t *testing.T) {
 		t.Fatalf("restart: %v", err)
 	default:
 	}
-	out, err = Control(e, "s1", protocol.WorkflowControl{RunID: st2.ID, Action: protocol.WorkflowForget}, nil)
+	out, err = Control(e, workflow.Caller{Owner: "s1"}, protocol.WorkflowControl{RunID: st2.ID, Action: protocol.WorkflowForget}, nil)
 	if err != nil || out.Forgot != st2.ID || !out.Relist || len(Runs(e, "s1")) != 1 {
 		t.Fatalf("forget: %+v %v", out, err)
 	}

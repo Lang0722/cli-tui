@@ -31,7 +31,7 @@ const toolDescription = `Run a workflow: a JavaScript script that orchestrates m
 
 Call this only when the user asked for a workflow or for multi-agent orchestration in their own words, or ran a saved workflow. A workflow can start hundreds of agents; a task that would merely benefit from one is not a request. When unsure, say what a workflow would do and ask.
 
-Pass "script" to run a new script, "name" to run a saved workflow, and "resumeFromRunId" to continue a paused, stopped or failed run: its finished agents are not run again. With "resumeFromRunId" a "script" replaces the run's script, for fixing a script and carrying on.`
+Pass "script" to run a new script, "name" to run a saved workflow, and "resumeFromRunId" to continue a paused, stopped or failed run of this conversation: the script runs again from the top, and agents that finished before the point where the run broke off are not run again. With "resumeFromRunId" a "script" replaces the run's script, for fixing a script and carrying on.`
 
 const toolInputSchema = `{
   "type": "object",
@@ -61,9 +61,11 @@ type ToolInput struct {
 // status is no longer running), give the model the outcome with
 // ResultText.
 //
-// owner is recorded as the run's RunState.Owner: pass the session (or
-// whatever the harness routes events and results by) that made the call.
-func (e *Engine) CallTool(owner string, input json.RawMessage) (string, RunState, error) {
+// by says who calls: by.Owner is recorded as the run's RunState.Owner
+// (pass the session, or whatever the harness routes events and results
+// by), and a run of another owner cannot be resumed.
+func (e *Engine) CallTool(by Caller, input json.RawMessage) (string, RunState, error) {
+	owner := by.Owner
 	var in ToolInput
 	if err := json.Unmarshal(input, &in); err != nil {
 		return "", RunState{}, fmt.Errorf("workflow: bad tool input: %w", err)
@@ -71,7 +73,18 @@ func (e *Engine) CallTool(owner string, input json.RawMessage) (string, RunState
 	if in.Script == "" && in.Name == "" && in.ResumeFromRunID == "" {
 		return "", RunState{}, errors.New("workflow: give a script, the name of a saved workflow, or resumeFromRunId")
 	}
-	st, err := e.Start(StartRequest{Script: in.Script, Name: in.Name, Args: in.Args, ResumeFrom: in.ResumeFromRunID, Owner: owner})
+	if in.Script != "" && in.Name != "" {
+		return "", RunState{}, errors.New("workflow: give either a script or the name of a saved workflow, not both")
+	}
+	if id := in.ResumeFromRunID; id != "" {
+		// A model may continue the runs of its own conversation only: a
+		// run ID seen elsewhere must not move that run here.
+		st, ok := e.Run(id)
+		if !ok || st.Owner != owner {
+			return "", RunState{}, fmt.Errorf("%w: %s", ErrNoRun, id)
+		}
+	}
+	st, err := e.Start(StartRequest{Script: in.Script, Name: in.Name, ProjectDir: by.ProjectDir, Args: in.Args, ResumeFrom: in.ResumeFromRunID, Owner: owner})
 	if err != nil {
 		return "", RunState{}, err
 	}
@@ -101,7 +114,7 @@ func ResultText(st RunState) string {
 		}
 	case StatusFailed:
 		fmt.Fprintf(&b, "Workflow %s (run %s) failed: %s\n", st.Name, st.ID, st.Error)
-		fmt.Fprintf(&b, "%d of %d agents had finished. To fix the script and keep their results, call the workflow tool with resumeFromRunId %q and the corrected script.", st.Done, st.Agents, st.ID)
+		fmt.Fprintf(&b, "%d of %d agents had finished. If the script is at fault, correct it and call the workflow tool with resumeFromRunId %q and the corrected script: finished agents whose prompts did not change are not run again.", st.Done, st.Agents, st.ID)
 	case StatusPaused:
 		fmt.Fprintf(&b, "Workflow %s (run %s) was paused by the user with %d of %d agents finished. Do not resume it unless the user asks.", st.Name, st.ID, st.Done, st.Agents)
 	case StatusStopped:
@@ -145,10 +158,10 @@ The rest is the body of an async function: use await at the top level, and retur
 ## API
 
 - agent(prompt, options?) starts one subagent and returns a promise. It resolves to the agent's final text, or, with options.schema, to the parsed value matching that JSON Schema. It resolves to null when the agent failed, so check for null before using a result.
-  - schema: a JSON Schema. Use one whenever the script reads the result as data (a list to fan out over, a verdict to branch on). The output is validated and the agent is asked again, up to {{attempts}} times, until it fits.
+  - schema: a JSON Schema. Use one whenever the script reads the result as data (a list to fan out over, a verdict to branch on). The output is validated and the agent is asked again until it fits, {{attempts}} attempts in all; after that the call fails (null).
   - label: a short name for the progress view. Give one in a fan-out, for example the file name.
   - phase: the phase this agent belongs to, when it differs from the current one.
-  - timeoutMs, stallMs: give up on, or restart, an agent that takes or stays silent too long.
+  - timeoutMs: give up on an agent that takes longer (it fails: null). stallMs: restart an agent that has gone silent for that long.
   - Other options (for example model) are passed through to the harness.
 - parallel(list) runs a list of thunks (functions returning a promise) or promises together and resolves to their results in order. An item that throws becomes null.
 - pipeline(items, stage1, stage2, ...) sends every item through the stages independently, items side by side. stage1 gets (item, index); each later stage gets (previous result, item, index). An item whose stage throws becomes null. Prefer this to a parallel() per stage: an item does not wait for the slowest item of the previous stage.
@@ -158,10 +171,11 @@ The rest is the body of an async function: use await at the top level, and retur
 
 ## Rules
 
-- The script must be deterministic: a resumed run executes it again from the top and reuses the results of calls it recognises by their prompt and options. Date.now(), new Date() without arguments and Math.random() throw. Take timestamps or seeds from args.
+- The script must be deterministic: a resumed run executes it again from the top and reuses the results of calls it recognises by their prompt and options, up to the first call that has to run; everything after that runs again. Date.now(), new Date() without arguments and Math.random() throw. Take timestamps or seeds from args.
+- Await every agent you start. When the script returns, agents still running are cancelled and their work is lost.
 - At most {{concurrent}} agents run at once; the rest queue, so start everything you need and let the engine pace it. A run may make at most {{agents}} agent() calls, and one parallel() or pipeline() call takes at most {{fanout}} items. Do not launch far more agents than the task needs: every agent costs tokens.
 - Keep work that needs judgement in agents and keep the script to plumbing: collecting, filtering, grouping, deciding what runs next.
-- Return a compact value. Have a final agent write the summary when the raw results are large.
+- Return a compact value that JSON can hold (objects, arrays, strings, numbers). Have a final agent write the summary when the raw results are large.
 - A failed agent is null, not an exception. Filter with results.filter(Boolean) or handle null where it matters.
 
 ## Example

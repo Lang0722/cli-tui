@@ -42,7 +42,10 @@ func TestScriptMistakes(t *testing.T) {
 		{src: meta + "await pipeline('abc', (x) => x)", failed: "items must be an array"},
 		{src: meta + "return await new Promise(() => {})", failed: "waiting on a promise that nothing will resolve"},
 		{src: meta + "const f = async () => { throw new Error('inner') }\nf()\nreturn 1", logged: "Unhandled rejection in the script: Error: inner (workflow.js:2:"},
-		{src: meta + "const c = {}; c.c = c\nreturn c", logged: "return value is not JSON"},
+		{src: meta + "const c = {}; c.c = c\nreturn c", failed: "return value cannot be written as JSON"},
+		{src: meta + "const o = Object.create(null)\no.self = o\nreturn o", failed: "return value cannot be written as JSON"},
+		{src: meta + "throw Object.create(null)", failed: "the script threw"},
+		{src: meta + "return () => 1", logged: ""},
 	} {
 		h := newHarness(t, nil)
 		st, err := h.e.Start(StartRequest{Script: c.src})

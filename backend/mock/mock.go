@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"agenttui/backend/workflow"
+	"agenttui/backend/workflow/wfproto"
 	"agenttui/protocol"
 )
 
@@ -39,6 +40,7 @@ type Backend struct {
 	cwd       string // where new sessions start (/cd changes it)
 	mu        sync.Mutex
 	closeOnce sync.Once
+	closing   atomic.Bool // Close has begun: nothing new is started
 	model     string
 	effort    string
 	access    int // index into accessModes
@@ -50,6 +52,7 @@ type Backend struct {
 	answers   map[string]answerWait
 	wf        *workflow.Engine  // dynamic workflows (workflows.go)
 	wfBatch   *workflow.Batcher // its events, a few batches a second
+	wfDir     string            // the project workflows last advertised as commands
 
 	// sessions are the loaded sessions (live.go); attached is the one the
 	// UI shows. sendMu orders every event send against attaching.
@@ -649,13 +652,14 @@ func (b *Backend) slash(op protocol.SlashCommand) {
 		b.notice(protocol.BackgroundEvent{Message: "(mock) /standup is a command the backend advertised with slash_commands"})
 	default:
 		// A saved workflow runs as /name.
-		for _, w := range b.wf.Saved() {
-			if w.Name == op.Name {
-				if l := b.attachedAs(op.SessionID, "/"+op.Name); l != nil {
-					b.runSaved(l, op.Name, op.Args)
-				}
-				return
+		b.mu.Lock()
+		dir := b.callerLocked(b.attached).ProjectDir
+		b.mu.Unlock()
+		if wfproto.IsCommand(b.wf, dir, op.Name) {
+			if l := b.attachedAs(op.SessionID, "/"+op.Name); l != nil {
+				b.runSaved(l, op.Name, op.Args)
 			}
+			return
 		}
 		b.notice(protocol.Warning{Message: "/" + op.Name + " is not implemented by the mock backend"})
 	}
@@ -785,7 +789,7 @@ func sleep(ctx context.Context, d time.Duration) bool {
 // startPending runs the next input that arrived during l's last turn.
 func (b *Backend) startPending(l *live) {
 	b.mu.Lock()
-	if len(l.pending) == 0 || l.cancel != nil {
+	if len(l.pending) == 0 || l.cancel != nil || b.closing.Load() {
 		b.mu.Unlock()
 		return
 	}

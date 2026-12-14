@@ -189,16 +189,32 @@ func (b *Backend) terminateTerminal(sessionID, thread, processID string) {
 // would outlive it. Safe to call more than once.
 func (b *Backend) Close() {
 	b.closeOnce.Do(func() {
+		b.closing.Store(true)
 		b.mu.Lock()
+		var turns []*turn
 		for _, l := range b.sessions {
 			if l.cancel != nil {
 				l.cancel()
+			}
+			if l.active != nil {
+				turns = append(turns, l.active)
 			}
 			for _, stop := range l.shellStops {
 				stop()
 			}
 		}
 		b.mu.Unlock()
+		// The interrupted turns record their end: wait for that, so
+		// nothing is written after Close has returned.
+		limit := time.After(2 * time.Second)
+	wait:
+		for _, t := range turns {
+			select {
+			case <-t.done:
+			case <-limit:
+				break wait
+			}
+		}
 		// Running workflows are paused: their journals let the next
 		// start resume them. Bounded, like everything at shutdown.
 		closed := make(chan struct{})

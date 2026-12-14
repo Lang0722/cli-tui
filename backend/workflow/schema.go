@@ -87,46 +87,62 @@ func checkTypes(v any, path string) error {
 // res.Text. The error is worded for the agent, as feedback for its next
 // attempt.
 func structured(rs *jsonschema.Resolved, res AgentResult) (json.RawMessage, error) {
-	raw := bytes.TrimSpace(res.Output)
-	if len(raw) == 0 {
-		raw = extractJSON(res.Text)
-		if raw == nil {
-			return nil, errors.New("the answer must be a single JSON value matching the schema, and no JSON was found in it")
+	fits := func(raw []byte) error {
+		var v any
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("the answer is not valid JSON: %v", err)
+		}
+		if err := rs.Validate(v); err != nil {
+			return fmt.Errorf("the answer does not match the schema: %v", err)
+		}
+		return nil
+	}
+	if raw := bytes.TrimSpace(res.Output); len(raw) > 0 {
+		return json.RawMessage(raw), fits(raw)
+	}
+	// Text may hold more than one JSON value (an example, a quoted
+	// input, then the answer): the last one that fits is the answer.
+	found := jsonValues(res.Text)
+	if len(found) == 0 {
+		return nil, errors.New("the answer must be a single JSON value matching the schema, and no JSON was found in it")
+	}
+	var first error
+	for i := len(found) - 1; i >= 0; i-- {
+		err := fits(found[i])
+		if err == nil {
+			return found[i], nil
+		}
+		if first == nil {
+			first = err
 		}
 	}
-	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
-		return nil, fmt.Errorf("the answer is not valid JSON: %v", err)
-	}
-	if err := rs.Validate(v); err != nil {
-		return nil, fmt.Errorf("the answer does not match the schema: %v", err)
-	}
-	return json.RawMessage(raw), nil
+	return nil, first
 }
 
-// extractJSON finds a JSON value in an agent's text: the whole text, a
-// fenced block, or the outermost object or array.
-func extractJSON(text string) json.RawMessage {
+// jsonValues finds the JSON values in an agent's text, in order: the
+// whole text when it is one value, otherwise every object or array that
+// stands in it (in a fenced block or in prose), outermost only.
+func jsonValues(text string) []json.RawMessage {
 	text = strings.TrimSpace(text)
-	if json.Valid([]byte(text)) && text != "" {
-		return json.RawMessage(text)
+	if text == "" {
+		return nil
 	}
-	if i := strings.Index(text, "```"); i >= 0 {
-		rest := text[i+3:]
-		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
-			rest = rest[nl+1:] // drop the language tag
-		}
-		if j := strings.Index(rest, "```"); j >= 0 {
-			if block := strings.TrimSpace(rest[:j]); json.Valid([]byte(block)) && block != "" {
-				return json.RawMessage(block)
-			}
-		}
+	if json.Valid([]byte(text)) {
+		return []json.RawMessage{json.RawMessage(text)}
 	}
-	for _, pair := range [][2]byte{{'{', '}'}, {'[', ']'}} {
-		i, j := strings.IndexByte(text, pair[0]), strings.LastIndexByte(text, pair[1])
-		if i >= 0 && j > i && json.Valid([]byte(text[i:j+1])) {
-			return json.RawMessage(text[i : j+1])
+	var out []json.RawMessage
+	for i := 0; i < len(text); i++ {
+		if text[i] != '{' && text[i] != '[' {
+			continue
 		}
+		// The decoder reads one value and says where it ended.
+		dec := json.NewDecoder(strings.NewReader(text[i:]))
+		var v json.RawMessage
+		if dec.Decode(&v) != nil {
+			continue // not JSON from here: "{x}", "[sic]"
+		}
+		out = append(out, v)
+		i += int(dec.InputOffset()) - 1
 	}
-	return nil
+	return out
 }

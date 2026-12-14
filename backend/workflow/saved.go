@@ -30,30 +30,38 @@ type Saved struct {
 	Error string `json:"error,omitempty"`
 }
 
-// SetProjectDir changes the folder of project workflows, for a harness
-// whose working directory can change.
-func (e *Engine) SetProjectDir(dir string) {
-	e.mu.Lock()
-	e.projectDir = dir
-	e.mu.Unlock()
-}
-
-func (e *Engine) savedDir(scope Scope) string {
+// savedDir is the folder of a scope. projectDir is the caller's folder of
+// project workflows, "" for the configured one.
+func (e *Engine) savedDir(scope Scope, projectDir string) string {
 	if scope == ScopeUser {
 		return e.cfg.UserDir
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.projectDir
+	if projectDir != "" {
+		return projectDir
+	}
+	return e.cfg.ProjectDir
 }
 
-// scanSaved reads the workflow files of one folder.
-func scanSaved(dir string, scope Scope) []Saved {
+func (e *Engine) reserved(name string) bool {
+	for _, r := range e.cfg.Reserved {
+		if r == name {
+			return true
+		}
+	}
+	return false
+}
+
+// scanSaved reads the workflow files of one folder: one entry per name.
+// A workflow is known by its meta.name, a file that does not parse by its
+// file name. When several files claim a name, one that parses wins over
+// one that does not, then <name>.js over a file named otherwise (a copy
+// whose meta was not renamed), then the first by file name.
+func (e *Engine) scanSaved(dir string, scope Scope) []Saved {
 	if dir == "" {
 		return nil
 	}
-	var out []Saved
-	entries, _ := os.ReadDir(dir)
+	byName := map[string]Saved{}
+	entries, _ := os.ReadDir(dir) // sorted by file name
 	for _, ent := range entries {
 		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".js") {
 			continue
@@ -70,18 +78,11 @@ func scanSaved(dir string, scope Scope) []Saved {
 			for _, p := range script.Meta.Phases {
 				s.Phases = append(s.Phases, p.Title)
 			}
+			if e.reserved(s.Name) {
+				s.Error = "/" + s.Name + " is a command of the app: give the workflow another meta.name"
+			}
 		}
-		out = append(out, s)
-	}
-	return out
-}
-
-// Saved lists the saved workflows by name. A project workflow hides a
-// user workflow of the same name.
-func (e *Engine) Saved() []Saved {
-	byName := map[string]Saved{}
-	for _, scope := range []Scope{ScopeUser, ScopeProject} { // project last: it wins
-		for _, s := range scanSaved(e.savedDir(scope), scope) {
+		if old, taken := byName[s.Name]; !taken || better(s, old) {
 			byName[s.Name] = s
 		}
 	}
@@ -93,28 +94,64 @@ func (e *Engine) Saved() []Saved {
 	return out
 }
 
+// better reports whether s should stand for their shared name instead of
+// old, which was found first.
+func better(s, old Saved) bool {
+	if (s.Error == "") != (old.Error == "") {
+		return s.Error == ""
+	}
+	own := func(v Saved) bool { return filepath.Base(v.Path) == v.Name+".js" }
+	return own(s) && !own(old)
+}
+
+// Saved lists the saved workflows by name: the user's and those of
+// projectDir ("": Config.ProjectDir). A project workflow hides a user
+// workflow of the same name, unless only the user's can run.
+func (e *Engine) Saved(projectDir string) []Saved {
+	byName := map[string]Saved{}
+	for _, s := range e.scanSaved(e.savedDir(ScopeUser, ""), ScopeUser) {
+		byName[s.Name] = s
+	}
+	for _, s := range e.scanSaved(e.savedDir(ScopeProject, projectDir), ScopeProject) {
+		if old, taken := byName[s.Name]; taken && s.Error != "" && old.Error == "" {
+			continue
+		}
+		byName[s.Name] = s
+	}
+	out := make([]Saved, 0, len(byName))
+	for _, s := range byName {
+		out = append(out, s)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
 // Save writes a run's script to the folder of that scope as
-// <meta.name>.js, replacing a workflow of the same name there.
-func (e *Engine) Save(runID string, scope Scope) (Saved, error) {
+// <meta.name>.js, replacing a workflow of the same name there. For
+// ScopeProject, projectDir is the folder ("": Config.ProjectDir).
+func (e *Engine) Save(runID string, scope Scope, projectDir string) (Saved, error) {
 	src, err := e.Script(runID)
 	if err != nil {
 		return Saved{}, err
 	}
-	return e.SaveScript(src, scope)
+	return e.SaveScript(src, scope, projectDir)
 }
 
 // SaveScript saves a script that is not tied to a run.
-func (e *Engine) SaveScript(src string, scope Scope) (Saved, error) {
+func (e *Engine) SaveScript(src string, scope Scope, projectDir string) (Saved, error) {
 	if scope != ScopeProject && scope != ScopeUser {
 		return Saved{}, fmt.Errorf("workflow: unknown scope %q", scope)
 	}
-	dir := e.savedDir(scope)
+	dir := e.savedDir(scope, projectDir)
 	if dir == "" {
 		return Saved{}, fmt.Errorf("workflow: no folder is configured for %s workflows", scope)
 	}
 	script, err := Parse(src)
 	if err != nil {
 		return Saved{}, err
+	}
+	if e.reserved(script.Meta.Name) {
+		return Saved{}, fmt.Errorf("workflow: /%s is already a command of the app: change meta.name to save this workflow", script.Meta.Name)
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return Saved{}, err
@@ -131,8 +168,8 @@ func (e *Engine) SaveScript(src string, scope Scope) (Saved, error) {
 }
 
 // DeleteSaved removes a saved workflow from one scope.
-func (e *Engine) DeleteSaved(name string, scope Scope) error {
-	for _, s := range scanSaved(e.savedDir(scope), scope) {
+func (e *Engine) DeleteSaved(name string, scope Scope, projectDir string) error {
+	for _, s := range e.scanSaved(e.savedDir(scope, projectDir), scope) {
 		if s.Name == name {
 			return os.Remove(s.Path)
 		}
@@ -141,8 +178,8 @@ func (e *Engine) DeleteSaved(name string, scope Scope) error {
 }
 
 // loadSaved returns the source of the saved workflow of that name.
-func (e *Engine) loadSaved(name string) (string, error) {
-	for _, s := range e.Saved() {
+func (e *Engine) loadSaved(name, projectDir string) (string, error) {
+	for _, s := range e.Saved(projectDir) {
 		if s.Name != name {
 			continue
 		}

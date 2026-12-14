@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"agenttui/backend/workflow/wfproto"
 	"agenttui/protocol"
 )
 
@@ -43,6 +44,8 @@ type live struct {
 	unread bool // finished or started waiting while not attached
 	failed bool // the last turn reported an error
 	shown  taskKey
+
+	reporting map[string]bool // workflow runs whose result turn is on its way (workflows.go)
 }
 
 func newLive(f *sessionFile) *live {
@@ -181,10 +184,16 @@ func (b *Backend) send(l *live, thread string, m protocol.EventMsg) {
 	var title *protocol.SessionTitle
 	var warn *protocol.Warning
 	if thread == "" {
-		l.track(m)
+		// A workflow's status change is kept without the agent rows that
+		// went out with it.
+		kept := m
+		if u, ok := m.(protocol.WorkflowUpdated); ok {
+			kept = wfproto.Recorded(u)
+		}
+		l.track(kept)
 		if replayable(m) {
 			before := l.f.Meta.Title
-			l.f.record(m, time.Now())
+			l.f.record(kept, time.Now())
 			if err := b.store.save(l.f); err != nil && !b.saveErr {
 				b.saveErr = true
 				warn = &protocol.Warning{Message: "could not save the session: " + err.Error()}
@@ -245,7 +254,9 @@ func (b *Backend) attach(l *live, resumed bool) {
 	old := b.attached
 	b.attached = l
 	b.sessions[l.id()] = l
-	if old != nil && old != l && old.disposable() {
+	// A fresh session is dropped when it is left, unless it has workflow
+	// runs: they are reached only through it.
+	if old != nil && old != l && old.disposable() && !wfproto.Owns(b.wf, old.id()) {
 		delete(b.sessions, old.id())
 	}
 	l.unread = false
@@ -262,11 +273,21 @@ func (b *Backend) attach(l *live, resumed bool) {
 		}
 	}
 	id := fmt.Sprint(b.turn.Load())
+	// Project workflows are those of the directory the session works in.
+	dir := b.callerLocked(l).ProjectDir
+	moved := b.wfDir != "" && b.wfDir != dir
+	b.wfDir = dir
 	b.mu.Unlock()
 	for _, e := range evs {
 		e.ID = id
 		b.events <- e
 	}
+	if moved {
+		b.events <- protocol.Event{ID: id, Msg: protocol.SlashCommands{Commands: b.commands()}}
+	}
+	// Results of its workflows that the model has not been given yet (the
+	// program was closed before they could be).
+	go b.reportWorkflows(l)
 }
 
 func (b *Backend) configuredLocked(l *live) protocol.SessionConfigured {
@@ -278,7 +299,7 @@ func (b *Backend) configuredLocked(l *live) protocol.SessionConfigured {
 		Permissions: mode.permissions, ApprovalMode: mode.approval,
 		ForkedFrom: l.f.ForkedFrom, ForkedFromTitle: l.f.ForkedFromTitle,
 		BackgroundTerminals: backgroundTerminalsLocked(l),
-		Workflows:           b.workflowRuns(l.id()),
+		Workflows:           wfproto.Runs(b.wf, l.id()),
 	}
 	if l.f.Meta.Cwd != "" {
 		sc.Cwd = l.f.Meta.Cwd

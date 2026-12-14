@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"agenttui/backend/workflow"
+	"agenttui/backend/workflow/wfproto"
 	"agenttui/protocol"
 )
 
@@ -39,11 +40,17 @@ var wfDelay = 400 * time.Millisecond
 
 func (b *Backend) initWorkflows(dir string) error {
 	b.wfBatch = workflow.NewBatcher(150*time.Millisecond, b.onWorkflowBatch)
+	// A workflow may not take the name of a command: the mock's own here.
+	// A real harness adds the UI's local commands (tui.DefaultCommands).
+	reserved := []string{"new", "compact", "model", "approvals", "mcp", "reload-mcp", "workflows"}
+	for _, c := range mockCommands {
+		reserved = append(reserved, c.Name)
+	}
 	eng, err := workflow.Open(workflow.Config{
 		Spawner:       workflowSpawner{b},
 		Dir:           filepath.Join(dir, "workflows", "runs"),
-		ProjectDir:    workflowProjectDir(b.cwd),
 		UserDir:       filepath.Join(dir, "workflows", "saved"),
+		Reserved:      reserved,
 		MaxConcurrent: 4, // few enough that a fan-out visibly queues
 		OnEvent:       b.wfBatch.Event,
 	})
@@ -58,17 +65,32 @@ func workflowProjectDir(cwd string) string {
 	return filepath.Join(cwd, ".agenttui", "workflows")
 }
 
-// commands are the slash commands the mock advertises: its own and one
-// per saved workflow.
-func (b *Backend) commands() []protocol.CommandInfo {
-	out := append([]protocol.CommandInfo(nil), mockCommands...)
-	for _, s := range b.wf.Saved() {
-		if s.Error != "" {
-			continue
-		}
-		out = append(out, protocol.CommandInfo{Name: s.Name, Description: "(workflow) " + s.Description, AvailableDuringTask: true})
+// callerLocked is session l as the engine knows it: the owner of its
+// runs, with the project workflows of the directory it works in.
+func (b *Backend) callerLocked(l *live) workflow.Caller {
+	cwd := b.cwd
+	if l.f.Meta.Cwd != "" {
+		cwd = l.f.Meta.Cwd
 	}
-	return out
+	return workflow.Caller{Owner: l.id(), ProjectDir: workflowProjectDir(cwd)}
+}
+
+func (b *Backend) caller(l *live) workflow.Caller {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.callerLocked(l)
+}
+
+// commands are the slash commands the mock advertises: its own and one
+// per saved workflow of the attached session's project.
+func (b *Backend) commands() []protocol.CommandInfo {
+	b.mu.Lock()
+	dir := ""
+	if b.attached != nil {
+		dir = b.callerLocked(b.attached).ProjectDir
+	}
+	b.mu.Unlock()
+	return append(append([]protocol.CommandInfo(nil), mockCommands...), wfproto.Commands(b.wf, dir)...)
 }
 
 // workflowSpawner runs a workflow's agents as subagent threads.
@@ -77,11 +99,14 @@ type workflowSpawner struct{ b *Backend }
 func (s workflowSpawner) Spawn(ctx context.Context, req workflow.AgentRequest) (workflow.AgentResult, error) {
 	b := s.b
 	run, _ := b.wf.Run(req.RunID)
-	b.mu.Lock()
-	l := b.sessions[run.Owner]
-	b.mu.Unlock()
-	if l == nil {
-		return workflow.AgentResult{}, fmt.Errorf("session %s is not loaded", run.Owner)
+	// The agents are threads of the session that owns the run. It is
+	// kept loaded while it has runs (attach); should it be gone all the
+	// same, the run cannot go on: failing agent after agent would let the
+	// script finish with nulls.
+	l, err := b.target(run.Owner, true)
+	if err != nil || run.Owner == "" {
+		b.wf.Pause(req.RunID)
+		return workflow.AgentResult{}, fmt.Errorf("the run's session %q cannot be loaded", run.Owner)
 	}
 	var out workflow.AgentResult
 	var failure error
@@ -291,7 +316,7 @@ func (t *turn) workflowDemo(text string) bool {
 	input, _ := json.Marshal(workflow.ToolInput{Script: script})
 	call := fmt.Sprintf("wf-call-%d", agentSeq.Add(1))
 	t.emit(protocol.ToolCallBegin{CallID: call, Tool: workflow.ToolName, Arguments: string(input)})
-	result, _, err := b.wf.CallTool(t.l.id(), input)
+	result, _, err := b.wf.CallTool(b.caller(t.l), input)
 	if err != nil {
 		t.emit(protocol.ToolCallEnd{CallID: call, Result: err.Error(), IsError: true})
 		return t.say("The workflow could not start: " + err.Error())
@@ -302,17 +327,9 @@ func (t *turn) workflowDemo(text string) bool {
 }
 
 // runSaved starts a saved workflow from its slash command. args is the
-// text after the name: JSON if it parses as JSON, a string otherwise.
+// text after the name.
 func (b *Backend) runSaved(l *live, name, args string) {
-	var raw json.RawMessage
-	if args = strings.TrimSpace(args); args != "" {
-		if json.Valid([]byte(args)) {
-			raw = json.RawMessage(args)
-		} else {
-			raw, _ = json.Marshal(args)
-		}
-	}
-	if _, err := b.wf.Start(workflow.StartRequest{Name: name, Args: raw, Owner: l.id()}); err != nil {
+	if _, err := wfproto.StartCommand(b.wf, b.caller(l), name, args); err != nil {
 		b.tell(l, protocol.Error{Message: "/" + name + ": " + err.Error()})
 	}
 }
@@ -320,34 +337,62 @@ func (b *Backend) runSaved(l *live, name, args string) {
 // onWorkflowBatch forwards a batch of engine events to the session that
 // owns the run.
 func (b *Backend) onWorkflowBatch(batch workflow.Batch) {
-	b.mu.Lock()
-	l := b.sessions[batch.Run.Owner]
-	b.mu.Unlock()
-	if l == nil {
-		return // its session is not loaded: the run's state stays in the engine
-	}
-	run := workflowRun(batch.Run)
-	upd := protocol.WorkflowUpdated{Run: run, Reset: batch.Reset, Logs: batch.Logs, Warning: strings.Join(batch.Warnings, "\n")}
-	for _, a := range batch.Agents {
-		upd.Agents = append(upd.Agents, workflowAgent(a))
-	}
-	if batch.Transition {
-		// A status change is part of the conversation: recorded, and
-		// replayed with the history. What it knows of agents and logs
-		// goes with it, since a Reset must not arrive apart from them.
-		b.send(l, "", upd)
-		if batch.Run.Status == workflow.StatusCompleted || batch.Run.Status == workflow.StatusFailed {
-			go b.reportWorkflow(l, batch.Run)
+	upd := wfproto.Updated(batch)
+	if !batch.Transition {
+		b.mu.Lock()
+		l := b.sessions[batch.Run.Owner]
+		b.mu.Unlock()
+		if l != nil {
+			b.tell(l, upd) // progress: only for whoever is watching now
 		}
 		return
 	}
-	b.tell(l, upd) // progress: only for whoever is watching now
+	// A status change is part of the conversation: it is recorded in the
+	// session's history (send keeps wfproto.Recorded of it) and replayed
+	// with it, so the session is loaded if it is not.
+	l, err := b.target(batch.Run.Owner, true)
+	if err != nil || batch.Run.Owner == "" {
+		return
+	}
+	b.send(l, "", upd)
+	if batch.Run.Unreported() {
+		b.reportWorkflows(l)
+	}
+}
+
+// reportWorkflows gives the model the outcome of each run of l that it
+// has not been given yet, one turn each, when the session has no turn
+// running. It is called when a run ends and when a session is attached:
+// an outcome that could not be delivered before the program closed is
+// delivered after the next start, since the engine keeps the "reported"
+// mark with the run.
+func (b *Backend) reportWorkflows(l *live) {
+	for _, st := range wfproto.Unreported(b.wf, l.id()) {
+		b.mu.Lock()
+		if l.reporting == nil {
+			l.reporting = map[string]bool{}
+		}
+		busy := l.reporting[st.ID]
+		l.reporting[st.ID] = true
+		b.mu.Unlock()
+		if !busy {
+			go b.reportWorkflow(l, st)
+		}
+	}
 }
 
 // reportWorkflow is the turn in which the "model" receives a run's
 // result and tells the user. It waits for the session's running turn.
 func (b *Backend) reportWorkflow(l *live, st workflow.RunState) {
+	defer func() {
+		b.mu.Lock()
+		delete(l.reporting, st.ID)
+		b.mu.Unlock()
+	}()
 	for {
+		if b.closing.Load() {
+			return // not delivered: the next start does it
+		}
 		b.mu.Lock()
 		active := l.active
 		if l.cancel == nil {
@@ -357,17 +402,22 @@ func (b *Backend) reportWorkflow(l *live, st workflow.RunState) {
 			t := &turn{b: b, l: l, ctx: ctx, done: make(chan struct{})}
 			l.active = t
 			b.mu.Unlock()
-			go func() {
-				defer close(t.done)
-				t.emit(protocol.TaskStarted{ContextWindow: contextWindow, StartedAt: time.Now()})
-				t.addTokens(st.Tokens / 20) // the result, not the agents' work, enters the context
-				t.finish(t.say(workflowSummary(st)))
-			}()
+			defer close(t.done)
+			t.emit(protocol.TaskStarted{ContextWindow: contextWindow, StartedAt: time.Now()})
+			t.addTokens(st.Tokens / 20) // the result, not the agents' work, enters the context
+			said := t.say(workflowSummary(st))
+			// Delivered, or dismissed by the user (an interrupt): either
+			// way it is not brought up again. A turn cut off by shutdown
+			// did not deliver it.
+			if said || !b.closing.Load() {
+				b.wf.MarkReported(st.ID)
+			}
+			t.finish(said)
 			return
 		}
 		b.mu.Unlock()
 		if active == nil {
-			time.Sleep(50 * time.Millisecond)
+			time.Sleep(20 * time.Millisecond)
 			continue
 		}
 		<-active.done
@@ -398,58 +448,23 @@ func workflowSummary(st workflow.RunState) string {
 	return head
 }
 
-func workflowRun(st workflow.RunState) protocol.WorkflowRun {
-	run := protocol.WorkflowRun{
-		ID: st.ID, Name: st.Name, Description: st.Description, Status: string(st.Status), Error: st.Error,
-		Result: capText(string(st.Result), 4000),
-		Agents: st.Agents, Running: st.Running, Queued: st.Queued, Done: st.Done, Failed: st.Failed, Replayed: st.Replayed,
-		Tokens: st.Tokens, Resumable: st.Resumable(), Execution: st.Execution, Restarted: st.Restarted, ScriptPath: st.ScriptPath,
-		StartedAt: st.StartedAt, UpdatedAt: st.UpdatedAt, FinishedAt: st.FinishedAt,
-	}
-	for _, p := range st.Phases {
-		run.Phases = append(run.Phases, protocol.WorkflowPhase{Title: p.Title, Detail: p.Detail, Agents: p.Agents, Running: p.Running, Done: p.Done, Failed: p.Failed})
-	}
-	return run
-}
-
-func workflowAgent(a workflow.AgentState) protocol.WorkflowAgent {
-	return protocol.WorkflowAgent{Seq: a.Seq, Label: a.Label, Phase: a.Phase, Status: string(a.Status), Replayed: a.Replayed, ThreadID: a.ThreadID, Error: a.Error}
-}
-
-// workflowRuns are a session's runs, most recent first. It is safe to
-// call with b.mu held: the engine has its own locks and never calls the
-// mock while it holds them.
-func (b *Backend) workflowRuns(session string) []protocol.WorkflowRun {
-	var out []protocol.WorkflowRun
-	for _, st := range b.wf.Runs() {
-		if st.Owner == session {
-			out = append(out, workflowRun(st))
-		}
-		if len(out) == 50 {
-			break
-		}
-	}
-	return out
-}
-
+// listWorkflows answers the UI's request for the session's runs and the
+// saved workflows. The list is taken and sent under the lock that orders
+// the session's events: it never says less than an update sent before it.
 func (b *Backend) listWorkflows(op protocol.ListWorkflows) {
 	l, err := b.target(op.SessionID, false)
 	if err != nil {
 		return
 	}
-	list := protocol.WorkflowList{Runs: b.workflowRuns(l.id()), RunID: op.RunID}
-	for _, s := range b.wf.Saved() {
-		list.Saved = append(list.Saved, protocol.SavedWorkflow{Name: s.Name, Description: s.Description, Scope: string(s.Scope), Path: s.Path, Error: s.Error})
+	by := b.caller(l)
+	b.sendMu.Lock()
+	defer b.sendMu.Unlock()
+	b.mu.Lock()
+	attached := b.attached == l
+	b.mu.Unlock()
+	if attached {
+		b.events <- protocol.Event{ID: fmt.Sprint(b.turn.Load()), Session: l.id(), Msg: wfproto.List(b.wf, by, op)}
 	}
-	if op.RunID != "" {
-		for _, a := range b.wf.Agents(op.RunID) {
-			list.Agents = append(list.Agents, workflowAgent(a))
-		}
-		if st, ok := b.wf.Run(op.RunID); ok {
-			list.Logs = st.Logs
-		}
-	}
-	b.tell(l, list)
 }
 
 func (b *Backend) workflowControl(op protocol.WorkflowControl) {
@@ -457,48 +472,20 @@ func (b *Backend) workflowControl(op protocol.WorkflowControl) {
 	if err != nil {
 		return
 	}
-	fail := func(err error) {
-		b.tell(l, protocol.Error{Message: "workflow " + op.Action + ": " + strings.TrimPrefix(err.Error(), "workflow: ")})
-	}
-	st, ok := b.wf.Run(op.RunID)
-	if !ok || st.Owner != l.id() {
-		fail(workflow.ErrNoRun)
-		return
-	}
-	switch op.Action {
-	case protocol.WorkflowPause:
-		err = b.wf.Pause(op.RunID)
-	case protocol.WorkflowStop:
-		err = b.wf.Stop(op.RunID)
-	case protocol.WorkflowResume:
-		_, err = b.wf.Resume(op.RunID)
-	case protocol.WorkflowRestart:
-		// Restart waits for the run's agents to stop: not on the op loop.
-		go func() {
-			if _, err := b.wf.Restart(op.RunID); err != nil {
-				fail(err)
-			}
-		}()
-	case protocol.WorkflowSave:
-		scope := workflow.ScopeUser
-		if op.Scope == string(workflow.ScopeProject) {
-			scope = workflow.ScopeProject
-		}
-		var s workflow.Saved
-		if s, err = b.wf.Save(op.RunID, scope); err == nil {
-			b.tell(l, protocol.BackgroundEvent{Message: fmt.Sprintf("Saved the workflow as /%s (%s)", s.Name, s.Path)})
-			b.notice(protocol.SlashCommands{Commands: b.commands()})
-			b.listWorkflows(protocol.ListWorkflows{SessionID: l.id()})
-		}
-	case protocol.WorkflowForget:
-		if err = b.wf.Forget(op.RunID); err == nil {
-			b.wfBatch.Forget(op.RunID)
-			b.listWorkflows(protocol.ListWorkflows{SessionID: l.id()})
-		}
-	default:
-		err = fmt.Errorf("unknown action %q", op.Action)
-	}
+	fail := func(err error) { b.tell(l, protocol.Error{Message: err.Error()}) }
+	out, err := wfproto.Control(b.wf, b.caller(l), op, fail)
 	if err != nil {
 		fail(err)
+		return
+	}
+	if out.Saved != nil {
+		b.tell(l, protocol.BackgroundEvent{Message: fmt.Sprintf("Saved the workflow as /%s (%s)", out.Saved.Name, out.Saved.Path)})
+		b.notice(protocol.SlashCommands{Commands: b.commands()})
+	}
+	if out.Forgot != "" {
+		b.wfBatch.Forget(out.Forgot)
+	}
+	if out.Relist {
+		b.listWorkflows(protocol.ListWorkflows{SessionID: l.id()})
 	}
 }

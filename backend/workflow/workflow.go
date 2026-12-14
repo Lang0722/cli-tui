@@ -30,8 +30,13 @@ import (
 
 // Spawner runs one subagent to completion. The harness implements it.
 //
-// Spawn must return when ctx is cancelled (a pause, a stop or a stalled
-// agent): the engine waits for it before the run can be resumed.
+// Spawn must return soon after ctx is cancelled (a pause, a stop, a
+// timeout or a stalled agent): the engine waits for it, and so do Pause,
+// Close and the next Resume. What it returns then is thrown away, error
+// or not, so a half-written answer does no harm.
+//
+// Spawn is called from many goroutines at once, up to
+// Config.MaxConcurrent per run.
 type Spawner interface {
 	Spawn(ctx context.Context, req AgentRequest) (AgentResult, error)
 }
@@ -66,9 +71,11 @@ type AgentRequest struct {
 	// Started tells the engine which thread runs this agent, so a UI can
 	// link the progress row to the agent's transcript. Optional.
 	Started func(threadID string)
-	// Heartbeat reports that the agent is making progress; the engine
-	// restarts an agent that stays silent longer than its stall timeout.
-	// Optional, and only read when a stall timeout is set.
+	// Heartbeat reports that the agent is making progress (a model
+	// delta, a tool call starting or ending). The engine restarts an
+	// agent that stays silent longer than its stall timeout. A harness
+	// that never calls Heartbeat gets no stall detection: the engine
+	// starts watching once any agent has called it.
 	Heartbeat func()
 }
 
@@ -107,8 +114,9 @@ type AgentResult struct {
 }
 
 // RateLimitError is returned by a Spawner that hit a usage limit. The
-// engine waits RetryAfter and spawns the agent again, without counting a
-// failure.
+// engine waits RetryAfter (30s when zero) and spawns the agent again,
+// without counting a failure, for as long as the limit lasts: a harness
+// that wants to give up returns another error.
 type RateLimitError struct {
 	RetryAfter time.Duration
 	Err        error
@@ -130,8 +138,15 @@ type Config struct {
 	Dir string
 	// ProjectDir and UserDir hold saved workflows (<name>.js); a project
 	// workflow wins over a user one of the same name. Either may be "".
+	// ProjectDir is the default: a harness whose conversations work in
+	// different directories names the folder per call (Caller.ProjectDir,
+	// StartRequest.ProjectDir).
 	ProjectDir string
 	UserDir    string
+	// Reserved are names a saved workflow may not have, because /name
+	// already means something: the harness's own slash commands and the
+	// UI's.
+	Reserved []string
 
 	MaxConcurrent  int // agents running at once per run (16)
 	MaxAgents      int // agent() calls per execution (1000)
@@ -164,6 +179,16 @@ const (
 	defaultStallRestarts  = 2
 	defaultLargeRun       = 25
 )
+
+// Caller says on whose behalf a call is made.
+type Caller struct {
+	// Owner is the conversation (a session id, say): it owns the runs it
+	// starts, and may continue only its own.
+	Owner string
+	// ProjectDir is that conversation's folder of project workflows ("":
+	// Config.ProjectDir).
+	ProjectDir string
+}
 
 // Status is the state of a run.
 type Status string
@@ -198,6 +223,9 @@ type RunState struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	Status      Status `json:"status"`
+	// Halting is set while a running run is being paused or stopped: the
+	// status it will have once its agents have returned.
+	Halting Status `json:"halting,omitempty"`
 	// Owner is the StartRequest's Owner: the conversation the run
 	// belongs to, in whatever form the harness names one.
 	Owner string `json:"owner,omitempty"`
@@ -205,7 +233,12 @@ type RunState struct {
 	Error string `json:"error,omitempty"`
 	// Result is the script's return value as JSON, once completed.
 	Result json.RawMessage `json:"result,omitempty"`
-	Args   json.RawMessage `json:"args,omitempty"`
+	// Reported is set by the harness (MarkReported) once the model has
+	// been given the outcome of this execution. It is stored with the
+	// run, so an outcome that was not delivered before the program closed
+	// can be delivered after the next start (Unreported).
+	Reported bool            `json:"reported,omitempty"`
+	Args     json.RawMessage `json:"args,omitempty"`
 
 	Phases []PhaseState `json:"phases,omitempty"`
 	// Agent counts of the current execution.
@@ -229,6 +262,12 @@ type RunState struct {
 	FinishedAt time.Time `json:"finished_at,omitzero"`
 	// Logs are the last log() lines and engine notices.
 	Logs []string `json:"logs,omitempty"`
+}
+
+// Unreported reports whether the run has an outcome the model has not
+// been given: it completed or failed, and MarkReported was not called.
+func (r RunState) Unreported() bool {
+	return !r.Reported && (r.Status == StatusCompleted || r.Status == StatusFailed)
 }
 
 // Resumable reports whether Resume can continue the run from its journal.
@@ -294,6 +333,7 @@ var (
 	ErrNotRunning = errors.New("workflow: the run is not running")
 	ErrRunning    = errors.New("workflow: the run is still running")
 	ErrStopping   = errors.New("workflow: agents of the stopped run are still alive, try again in a moment")
+	ErrElsewhere  = errors.New("workflow: the run is running in another process, which controls it")
 	ErrNoSaved    = errors.New("workflow: no saved workflow of that name")
 	ErrClosed     = errors.New("workflow: the engine is closed")
 )

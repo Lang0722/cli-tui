@@ -15,18 +15,22 @@ import "time"
 // an agent's transcript from its row.
 //
 //   - WorkflowUpdated belongs to the session that started the run
-//     (Event.Session). Send one when a run's status changes (it starts,
-//     is paused, resumed, stopped, completes or fails): the UI writes a
-//     row in the transcript for it, so record these in the session's
-//     history too. Between status changes, send one whenever phases,
-//     counts or agents change. Agents carries the rows that changed since
-//     the previous update, so a run with hundreds of agents stays cheap:
+//     (Event.Session). Send one with Transition set when a run's status
+//     changes (it starts, is paused, resumed, stopped, completes or
+//     fails): the UI writes a row in the transcript for exactly these, so
+//     record them in the session's history too, without Agents, Reset
+//     and Logs. Between status changes, send one whenever phases, counts
+//     or agents change. Agents carries the rows that changed since the
+//     previous update, so a run with hundreds of agents stays cheap:
 //     batch a few updates a second.
 //   - SessionConfigured.Workflows lists the session's runs as they are
 //     when the UI attaches. Agents are not in it: the UI asks for a run's
 //     rows (ListWorkflows with RunID) when the user opens the run.
 //   - ListWorkflows asks for the session's runs, old ones included, and
-//     for the saved workflows. Reply with WorkflowList.
+//     for the saved workflows. Reply with WorkflowList, in order with the
+//     updates: take the list and send it under the lock that orders the
+//     session's events, so that it never says less than an update sent
+//     before it.
 //   - Saved workflows are slash commands: advertise each with
 //     SlashCommands, and run it when its SlashCommand op arrives (Args is
 //     the text after the name; pass it to the script as its args).
@@ -56,10 +60,14 @@ type WorkflowRun struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	Status      string `json:"status"` // one of the Workflow run statuses
+	// Halting is set while a running run is being paused or stopped (its
+	// agents are still returning): the status it is about to have.
+	Halting string `json:"halting,omitempty"`
 	// Error says why a failed run failed.
 	Error string `json:"error,omitempty"`
 	// Result is the script's return value (JSON text), once completed.
-	// Long results may be cut: it is for display.
+	// Long results may be cut: it is for display. The model gets the
+	// result from the backend, not from here.
 	Result string `json:"result,omitempty"`
 
 	Phases []WorkflowPhase `json:"phases,omitempty"`
@@ -117,6 +125,11 @@ type WorkflowAgent struct {
 // WorkflowUpdated reports a run.
 type WorkflowUpdated struct {
 	Run WorkflowRun `json:"run"`
+	// Transition says that the run's status changed with this update (it
+	// started, was paused, resumed, stopped, completed or failed): the UI
+	// writes a transcript row for it. These are the updates to record in
+	// the session's history.
+	Transition bool `json:"transition,omitempty"`
 	// Agents are the rows that changed. Reset says that the run's agent
 	// list starts over with Agents (a resume or a restart runs the script
 	// again from the top), so rows not in it are gone.
@@ -129,14 +142,17 @@ type WorkflowUpdated struct {
 	Warning string `json:"warning,omitempty"`
 }
 
-// ListWorkflows asks for the runs and the saved workflows. With RunID it
-// asks for that run alone, with all of its agents and its recent logs.
+// ListWorkflows asks for the session's runs and the saved workflows. With
+// RunID it also asks for all the agents and the recent logs of that run,
+// which must belong to the session.
 type ListWorkflows struct {
 	RunID     string `json:"run_id,omitempty"`
 	SessionID string `json:"session_id,omitempty"`
 }
 
-// WorkflowList answers ListWorkflows: runs most recently started first.
+// WorkflowList answers ListWorkflows: all of the session's runs, most
+// recently started first, whether or not the op named one. A run the UI
+// knows as ended and that is not listed has been forgotten.
 type WorkflowList struct {
 	Runs  []WorkflowRun   `json:"runs"`
 	Saved []SavedWorkflow `json:"saved,omitempty"`

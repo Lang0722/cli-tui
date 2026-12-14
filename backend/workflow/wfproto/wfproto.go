@@ -18,13 +18,14 @@ import (
 	"agenttui/protocol"
 )
 
-// maxRuns is how many of a session's runs are listed.
+// maxRuns is how many of a session's ended runs are listed. Runs that
+// are going are always listed.
 const maxRuns = 50
 
 // Run converts a run's state.
 func Run(st workflow.RunState) protocol.WorkflowRun {
 	run := protocol.WorkflowRun{
-		ID: st.ID, Name: st.Name, Description: st.Description, Status: string(st.Status), Error: st.Error,
+		ID: st.ID, Name: st.Name, Description: st.Description, Status: string(st.Status), Halting: string(st.Halting), Error: st.Error,
 		Result: cut(string(st.Result), 4000),
 		Agents: st.Agents, Running: st.Running, Queued: st.Queued, Done: st.Done, Failed: st.Failed, Replayed: st.Replayed,
 		Tokens: st.Tokens, Resumable: st.Resumable(), Execution: st.Execution, Restarted: st.Restarted, ScriptPath: st.ScriptPath,
@@ -43,42 +44,84 @@ func Agent(a workflow.AgentState) protocol.WorkflowAgent {
 
 // Updated converts a Batcher batch into the event for the UI.
 //
-// When batch.Transition is set the run's status changed: send the event
-// and record it in the session's history, since the UI prints a
+// When its Transition is set the run's status changed: send it, and
+// record Recorded(it) in the session's history, since the UI prints a
 // transcript row for it and replays that row on resume. Otherwise it is
 // progress: send it to whoever is attached and do not record it.
 func Updated(batch workflow.Batch) protocol.WorkflowUpdated {
-	upd := protocol.WorkflowUpdated{Run: Run(batch.Run), Reset: batch.Reset, Logs: batch.Logs, Warning: strings.Join(batch.Warnings, "\n")}
+	upd := protocol.WorkflowUpdated{Run: Run(batch.Run), Transition: batch.Transition, Reset: batch.Reset, Logs: batch.Logs, Warning: strings.Join(batch.Warnings, "\n")}
 	for _, a := range batch.Agents {
 		upd.Agents = append(upd.Agents, Agent(a))
 	}
 	return upd
 }
 
+// Recorded is the copy of a transition to keep in the session's history
+// and to replay later: the run as it was, without the agent rows, the
+// reset and the log lines, which mean something only at the moment they
+// are sent.
+func Recorded(upd protocol.WorkflowUpdated) protocol.WorkflowUpdated {
+	return protocol.WorkflowUpdated{Run: upd.Run, Transition: upd.Transition, Warning: upd.Warning}
+}
+
 // Runs are the runs owned by owner, most recently started first, for
 // SessionConfigured.Workflows and WorkflowList.
 func Runs(e *workflow.Engine, owner string) []protocol.WorkflowRun {
 	var out []protocol.WorkflowRun
+	ended := 0
 	for _, st := range e.Runs() {
 		if st.Owner != owner {
 			continue
 		}
+		if !st.Status.Live() {
+			if ended++; ended > maxRuns {
+				continue
+			}
+		}
 		out = append(out, Run(st))
-		if len(out) == maxRuns {
-			break
+	}
+	return out
+}
+
+// Owns reports whether owner has runs: a harness that drops idle,
+// unused sessions must keep one that does, or its runs can no longer be
+// reached.
+func Owns(e *workflow.Engine, owner string) bool {
+	for _, st := range e.Runs() {
+		if st.Owner == owner {
+			return true
+		}
+	}
+	return false
+}
+
+// Unreported are the runs of owner whose outcome the model has not been
+// given, oldest first. Give each to the model (workflow.ResultText) when
+// the conversation is free, then call Engine.MarkReported. Check when a
+// run ends and when a session is loaded: an outcome that could not be
+// delivered before the program closed is then delivered after the next
+// start.
+func Unreported(e *workflow.Engine, owner string) []workflow.RunState {
+	var out []workflow.RunState
+	for _, st := range e.Runs() {
+		if st.Owner == owner && st.Unreported() {
+			out = append([]workflow.RunState{st}, out...)
 		}
 	}
 	return out
 }
 
-// List answers a ListWorkflows op from the session owner. A run of
+// List answers a ListWorkflows op from the session by.Owner. A run of
 // another session is not shown, whatever RunID asks for.
-func List(e *workflow.Engine, owner string, op protocol.ListWorkflows) protocol.WorkflowList {
-	list := protocol.WorkflowList{Runs: Runs(e, owner)}
-	for _, s := range e.Saved() {
+//
+// Send the answer in order with the updates: call List and send its
+// result under the lock that orders the session's events.
+func List(e *workflow.Engine, by workflow.Caller, op protocol.ListWorkflows) protocol.WorkflowList {
+	list := protocol.WorkflowList{Runs: Runs(e, by.Owner)}
+	for _, s := range e.Saved(by.ProjectDir) {
 		list.Saved = append(list.Saved, protocol.SavedWorkflow{Name: s.Name, Description: s.Description, Scope: string(s.Scope), Path: s.Path, Error: s.Error})
 	}
-	if st, ok := e.Run(op.RunID); ok && op.RunID != "" && st.Owner == owner {
+	if st, ok := e.Run(op.RunID); ok && op.RunID != "" && st.Owner == by.Owner {
 		list.RunID = op.RunID
 		for _, a := range e.Agents(op.RunID) {
 			list.Agents = append(list.Agents, Agent(a))
@@ -102,17 +145,17 @@ type Outcome struct {
 	Forgot string
 }
 
-// Control carries out a WorkflowControl op from the session owner. The
+// Control carries out a WorkflowControl op from the session by.Owner. The
 // run's status change arrives as engine events; Outcome says what else
 // to do. An error is for the user (send it as an Error event).
 //
 // A restart has to wait for the run's agents to stop, so it goes on in
 // the background: a failure there is reported through late, which may be
 // nil.
-func Control(e *workflow.Engine, owner string, op protocol.WorkflowControl, late func(error)) (Outcome, error) {
+func Control(e *workflow.Engine, by workflow.Caller, op protocol.WorkflowControl, late func(error)) (Outcome, error) {
 	var out Outcome
 	st, ok := e.Run(op.RunID)
-	if !ok || st.Owner != owner {
+	if !ok || st.Owner != by.Owner {
 		return out, Error(op.Action, workflow.ErrNoRun)
 	}
 	var err error
@@ -135,7 +178,7 @@ func Control(e *workflow.Engine, owner string, op protocol.WorkflowControl, late
 			scope = workflow.ScopeProject
 		}
 		var s workflow.Saved
-		if s, err = e.Save(op.RunID, scope); err == nil {
+		if s, err = e.Save(op.RunID, scope, by.ProjectDir); err == nil {
 			out.Saved, out.Relist = &s, true
 		}
 	case protocol.WorkflowForget:
@@ -157,10 +200,11 @@ func Error(action string, err error) error {
 }
 
 // Commands are the saved workflows as slash commands, to add to the
-// backend's own in SlashCommands. A file that does not parse is left out.
-func Commands(e *workflow.Engine) []protocol.CommandInfo {
+// backend's own in SlashCommands: the user's and those of projectDir. A
+// file that cannot run is left out.
+func Commands(e *workflow.Engine, projectDir string) []protocol.CommandInfo {
 	var out []protocol.CommandInfo
-	for _, s := range e.Saved() {
+	for _, s := range e.Saved(projectDir) {
 		if s.Error != "" {
 			continue
 		}
@@ -170,8 +214,8 @@ func Commands(e *workflow.Engine) []protocol.CommandInfo {
 }
 
 // IsCommand reports whether name is a saved workflow that can run.
-func IsCommand(e *workflow.Engine, name string) bool {
-	for _, s := range e.Saved() {
+func IsCommand(e *workflow.Engine, projectDir, name string) bool {
+	for _, s := range e.Saved(projectDir) {
 		if s.Name == name && s.Error == "" {
 			return true
 		}
@@ -179,12 +223,12 @@ func IsCommand(e *workflow.Engine, name string) bool {
 	return false
 }
 
-// StartCommand runs the saved workflow name for the session owner, as its
-// slash command does. text is what the user typed after the name: it is
-// the script's args, as JSON when it parses as JSON and as a string
+// StartCommand runs the saved workflow name for the session by.Owner, as
+// its slash command does. text is what the user typed after the name: it
+// is the script's args, as JSON when it parses as JSON and as a string
 // otherwise.
-func StartCommand(e *workflow.Engine, owner, name, text string) (workflow.RunState, error) {
-	return e.Start(workflow.StartRequest{Name: name, Args: Args(text), Owner: owner})
+func StartCommand(e *workflow.Engine, by workflow.Caller, name, text string) (workflow.RunState, error) {
+	return e.Start(workflow.StartRequest{Name: name, ProjectDir: by.ProjectDir, Args: Args(text), Owner: by.Owner})
 }
 
 // Args turns the text after a slash command into a script's args.

@@ -22,7 +22,7 @@ func TestWorkflowRowsAndFooter(t *testing.T) {
 	ev(m, protocol.SessionConfigured{Model: "m", SessionID: "s"})
 	printedPlain(m)
 
-	ev(m, protocol.WorkflowUpdated{Run: wfRunning(0, 0)})
+	ev(m, protocol.WorkflowUpdated{Run: wfRunning(0, 0), Transition: true})
 	out := printedPlain(m)
 	if !strings.Contains(out, "• Started workflow audit-packages") || !strings.Contains(out, "Audit every package.") ||
 		!strings.Contains(out, "/workflows to watch, pause or stop") {
@@ -58,7 +58,7 @@ func TestWorkflowRowsAndFooter(t *testing.T) {
 	done.Status, done.Running, done.Tokens = protocol.WorkflowCompleted, 0, 52_000
 	done.FinishedAt = done.StartedAt.Add(72 * time.Second)
 	done.Phases[0].Running = 0
-	ev(m, protocol.WorkflowUpdated{Run: done})
+	ev(m, protocol.WorkflowUpdated{Run: done, Transition: true})
 	out = printedPlain(m)
 	if !strings.Contains(out, "• Workflow audit-packages completed") || !strings.Contains(out, "4 agents · 52K tokens · 1m 12s") ||
 		!strings.Contains(out, "Review 4/4") {
@@ -72,12 +72,12 @@ func TestWorkflowRowsAndFooter(t *testing.T) {
 func TestWorkflowStatusRows(t *testing.T) {
 	m, _ := agentModel()
 	ev(m, protocol.SessionConfigured{Model: "m", SessionID: "s"})
-	ev(m, protocol.WorkflowUpdated{Run: wfRunning(0, 0)})
+	ev(m, protocol.WorkflowUpdated{Run: wfRunning(0, 0), Transition: true})
 	printedPlain(m)
 
 	paused := wfRunning(2, 5)
 	paused.Status, paused.Running, paused.Resumable = protocol.WorkflowPaused, 0, true
-	ev(m, protocol.WorkflowUpdated{Run: paused})
+	ev(m, protocol.WorkflowUpdated{Run: paused, Transition: true})
 	if out := printedPlain(m); !strings.Contains(out, "• Paused workflow audit-packages") ||
 		!strings.Contains(out, "2 of 5 agents finished · /workflows to resume") {
 		t.Fatalf("paused:\n%s", out)
@@ -86,7 +86,7 @@ func TestWorkflowStatusRows(t *testing.T) {
 	// A resume: the agent list starts over, the reused ones marked.
 	resumed := wfRunning(2, 2)
 	resumed.Execution, resumed.Replayed = 2, 2
-	ev(m, protocol.WorkflowUpdated{Run: resumed, Reset: true, Agents: []protocol.WorkflowAgent{
+	ev(m, protocol.WorkflowUpdated{Run: resumed, Reset: true, Transition: true, Agents: []protocol.WorkflowAgent{
 		{Seq: 1, Label: "a", Status: protocol.WorkflowAgentDone, Replayed: true},
 		{Seq: 2, Label: "b", Status: protocol.WorkflowAgentDone, Replayed: true}}})
 	if out := printedPlain(m); !strings.Contains(out, "• Resumed workflow audit-packages") {
@@ -98,7 +98,7 @@ func TestWorkflowStatusRows(t *testing.T) {
 
 	failed := resumed
 	failed.Status, failed.Error, failed.Failed, failed.Agents = protocol.WorkflowFailed, "agent #3 (c): boom", 1, 3
-	ev(m, protocol.WorkflowUpdated{Run: failed})
+	ev(m, protocol.WorkflowUpdated{Run: failed, Transition: true})
 	if out := printedPlain(m); !strings.Contains(out, "• Workflow audit-packages failed") || !strings.Contains(out, "agent #3 (c): boom") ||
 		!strings.Contains(out, "2 of 3 agents finished, 1 failed") {
 		t.Fatalf("failed:\n%s", out)
@@ -106,7 +106,7 @@ func TestWorkflowStatusRows(t *testing.T) {
 
 	restarted := wfRunning(0, 0)
 	restarted.Execution, restarted.Restarted = 3, true
-	ev(m, protocol.WorkflowUpdated{Run: restarted, Reset: true})
+	ev(m, protocol.WorkflowUpdated{Run: restarted, Reset: true, Transition: true})
 	if out := printedPlain(m); !strings.Contains(out, "• Restarted workflow audit-packages") {
 		t.Fatalf("restarted:\n%s", out)
 	}
@@ -116,7 +116,7 @@ func TestWorkflowStatusRows(t *testing.T) {
 
 	stopped := restarted
 	stopped.Status = protocol.WorkflowStopped
-	ev(m, protocol.WorkflowUpdated{Run: stopped})
+	ev(m, protocol.WorkflowUpdated{Run: stopped, Transition: true})
 	if out := printedPlain(m); !strings.Contains(out, "• Stopped workflow audit-packages") {
 		t.Fatalf("stopped:\n%s", out)
 	}
@@ -184,7 +184,7 @@ func TestWorkflowsView(t *testing.T) {
 		t.Fatalf("run with its agents:\n%s", v)
 	}
 	press(m, "esc")
-	if m.wf.view == nil || m.wf.view.runID != "" || m.wf.view.sel != 1 {
+	if m.wf.view == nil || m.wf.view.runID != "" || m.wf.view.cursor != "wf-0" {
 		t.Fatalf("esc from a run: %+v", m.wf.view)
 	}
 
@@ -235,10 +235,18 @@ func TestWorkflowsView(t *testing.T) {
 		t.Fatalf("after enter on an agent: view %+v, thread %q", m.wf.view, m.thread)
 	}
 
-	// A forgotten run leaves the open view.
+	// A forgotten run leaves the open view. Only a run that is not going
+	// can be forgotten: a list without a running one is older than it.
 	m.showThread("")
 	m.runCommand("workflows", "")
 	press(m, "enter")
+	ev(m, protocol.WorkflowList{Runs: []protocol.WorkflowRun{old}})
+	if m.wf.view.runID != "wf-1" || len(m.wf.runs) != 2 {
+		t.Fatalf("a list from before the run started took it away: %+v, %d runs", m.wf.view, len(m.wf.runs))
+	}
+	stopped := wfRunning(1, 3)
+	stopped.Status, stopped.Running = protocol.WorkflowStopped, 0
+	ev(m, protocol.WorkflowUpdated{Run: stopped, Transition: true})
 	ev(m, protocol.WorkflowList{Runs: []protocol.WorkflowRun{old}})
 	if m.wf.view.runID != "" || len(m.wf.runs) != 1 {
 		t.Fatalf("after the run was forgotten: %+v, %d runs", m.wf.view, len(m.wf.runs))

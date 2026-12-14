@@ -216,6 +216,14 @@ func (f *sessionFile) record(m protocol.EventMsg, at time.Time) {
 		f.Meta.Messages++
 	case protocol.TokenCount:
 		f.Tokens = m.TotalTokens
+	case protocol.WorkflowUpdated:
+		// A session whose only content is a workflow (a saved one run by
+		// its slash command) is used: it is saved and listed, so its runs
+		// stay reachable.
+		if f.Meta.Title == "" {
+			f.Meta.Title = "/" + m.Run.Name
+		}
+		f.Meta.Messages++
 	}
 	f.Events = append(f.Events, m)
 	f.Meta.UpdatedAt = at

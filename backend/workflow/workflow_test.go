@@ -885,7 +885,7 @@ func TestSpawnerPanic(t *testing.T) {
 func TestSaved(t *testing.T) {
 	h := newHarness(t, nil)
 	st := h.run(`return 'v1 ' + (args || 'none')`)
-	s, err := h.e.Save(st.ID, ScopeUser)
+	s, err := h.e.Save(st.ID, ScopeUser, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -893,12 +893,12 @@ func TestSaved(t *testing.T) {
 		t.Fatalf("%+v", s)
 	}
 	// A project workflow of the same name wins.
-	if _, err := h.e.SaveScript(strings.Replace(script(`return 'project ' + args`), "a test", "the project one", 1), ScopeProject); err != nil {
+	if _, err := h.e.SaveScript(strings.Replace(script(`return 'project ' + args`), "a test", "the project one", 1), ScopeProject, ""); err != nil {
 		t.Fatal(err)
 	}
 	os.WriteFile(filepath.Join(h.dir, "user", "broken.js"), []byte("nonsense"), 0o644)
 	os.WriteFile(filepath.Join(h.dir, "user", "notes.txt"), []byte("x"), 0o644)
-	list := h.e.Saved()
+	list := h.e.Saved("")
 	if len(list) != 2 || list[0].Name != "broken" || list[0].Error == "" || list[1].Scope != ScopeProject || list[1].Description != "the project one" {
 		t.Fatalf("%+v", list)
 	}
@@ -913,18 +913,85 @@ func TestSaved(t *testing.T) {
 	if _, err := h.e.Start(StartRequest{Name: "missing"}); !errors.Is(err, ErrNoSaved) {
 		t.Fatal(err)
 	}
-	if err := h.e.DeleteSaved("test", ScopeProject); err != nil {
+	if err := h.e.DeleteSaved("test", ScopeProject, ""); err != nil {
 		t.Fatal(err)
 	}
 	run, _ = h.e.Start(StartRequest{Name: "test"})
 	eq(t, result(t, h.wait(run.ID)), "v1 none")
-	// The project folder can move.
-	h.e.SetProjectDir(filepath.Join(h.dir, "elsewhere"))
-	if _, err := h.e.Save(run.ID, ScopeProject); err != nil {
+	// Each conversation has its own project folder.
+	elsewhere := filepath.Join(h.dir, "elsewhere")
+	if _, err := h.e.Save(run.ID, ScopeProject, elsewhere); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(h.dir, "elsewhere", "test.js")); err != nil {
+	if _, err := os.Stat(filepath.Join(elsewhere, "test.js")); err != nil {
 		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(elsewhere, "test.js"), []byte(script("return 'elsewhere'")), 0o644)
+	run, _ = h.e.Start(StartRequest{Name: "test", ProjectDir: elsewhere})
+	eq(t, result(t, h.wait(run.ID)), "elsewhere")
+	run, _ = h.e.Start(StartRequest{Name: "test"})
+	eq(t, result(t, h.wait(run.ID)), "v1 none")
+	if n := len(h.e.Saved(elsewhere)); n != 2 { // test (project), broken (user)
+		t.Fatalf("%+v", h.e.Saved(elsewhere))
+	}
+}
+
+// A workflow cannot take the name of a command.
+func TestReservedNames(t *testing.T) {
+	h := newHarness(t, func(c *Config) { c.Reserved = []string{"compact", "test"} })
+	if _, err := h.e.SaveScript(script("return 1"), ScopeUser, ""); err == nil || !strings.Contains(err.Error(), "already a command") {
+		t.Fatal(err)
+	}
+	// A file put there by hand is listed with the reason and does not run.
+	os.MkdirAll(filepath.Join(h.dir, "user"), 0o755)
+	os.WriteFile(filepath.Join(h.dir, "user", "compact.js"), []byte(strings.Replace(script("return 1"), "'test'", "'compact'", 1)), 0o644)
+	list := h.e.Saved("")
+	if len(list) != 1 || !strings.Contains(list[0].Error, "command of the app") {
+		t.Fatalf("%+v", list)
+	}
+	if _, err := h.e.Start(StartRequest{Name: "compact"}); err == nil {
+		t.Fatal("started")
+	}
+}
+
+// The harness records that a run's outcome reached the model, and the
+// record survives the engine.
+func TestReported(t *testing.T) {
+	h := newHarness(t, nil)
+	g := newGate()
+	h.f.answer = g.answer
+	g.hold("x")
+	st, _ := h.e.Start(StartRequest{Script: script("return await agent('x')")})
+	g.waitStarted(t, 1)
+	if err := h.e.MarkReported(st.ID); !errors.Is(err, ErrRunning) {
+		t.Fatal(err)
+	}
+	h.e.Pause(st.ID)
+	if st = h.wait(st.ID); st.Unreported() {
+		t.Fatal("a paused run has no outcome to report")
+	}
+	g.release("x")
+	h.e.Resume(st.ID)
+	if st = h.wait(st.ID); !st.Unreported() {
+		t.Fatalf("%+v", st)
+	}
+	if err := h.e.MarkReported(st.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.e.Close()
+	e2, err := Open(Config{Spawner: h.f, Dir: filepath.Join(h.dir, "runs")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e2.Close()
+	if st, _ = e2.Run(st.ID); st.Unreported() || st.Status != StatusCompleted {
+		t.Fatalf("%+v", st)
+	}
+	// A new execution has a new outcome.
+	e2.Resume(st.ID)
+	st, _ = e2.Wait(context.Background(), st.ID)
+	if !st.Unreported() {
+		t.Fatalf("%+v", st)
 	}
 }
 
@@ -935,7 +1002,7 @@ func TestTool(t *testing.T) {
 		t.Fatalf("%+v", spec)
 	}
 	in, _ := json.Marshal(ToolInput{Script: script(`return (await agent('q')) + args.x`), Args: json.RawMessage(`{"x":"!"}`)})
-	text, st, err := h.e.CallTool("s1", in)
+	text, st, err := h.e.CallTool(Caller{Owner: "s1"}, in)
 	if err != nil || !strings.Contains(text, st.ID) || !strings.Contains(text, "started") || st.Owner != "s1" {
 		t.Fatalf("%q %v", text, err)
 	}
@@ -944,13 +1011,20 @@ func TestTool(t *testing.T) {
 		t.Fatalf("%q", got)
 	}
 	in, _ = json.Marshal(ToolInput{ResumeFromRunID: st.ID})
-	text, st, err = h.e.CallTool("s1", in)
+	text, st, err = h.e.CallTool(Caller{Owner: "s1"}, in)
 	if err != nil || !strings.Contains(text, "resumed") {
 		t.Fatalf("%q %v", text, err)
 	}
 	h.wait(st.ID)
+	// Another conversation cannot take the run over by its ID.
+	if _, _, err := h.e.CallTool(Caller{Owner: "s2"}, in); !errors.Is(err, ErrNoRun) {
+		t.Fatalf("resume by another owner: %v", err)
+	}
+	if got, _ := h.e.Run(st.ID); got.Owner != "s1" || got.Execution != 2 {
+		t.Fatalf("%+v", got)
+	}
 	for _, bad := range []string{`{}`, `{"script":"return 1"}`, `{"name":"nope"}`, `{"resumeFromRunId":"nope"}`, `[`, `{"script":"x","args":`} {
-		if _, _, err := h.e.CallTool("s1", json.RawMessage(bad)); err == nil {
+		if _, _, err := h.e.CallTool(Caller{Owner: "s1"}, json.RawMessage(bad)); err == nil {
 			t.Errorf("%s: no error", bad)
 		}
 	}

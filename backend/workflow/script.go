@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/dop251/goja"
@@ -133,10 +134,24 @@ func skipSpaceAndComments(src string) int {
 	return i
 }
 
+// line1RE finds a position on line 1, where the wrapper stands before the
+// script's own text.
+var line1RE = regexp.MustCompile(`(Line |workflow\.js:)1:(\d+)`)
+
+// ownColumns turns positions in the wrapped source into positions in the
+// script: columns on line 1 lose the wrapper's width.
+func ownColumns(s string) string {
+	return line1RE.ReplaceAllStringFunc(s, func(m string) string {
+		sub := line1RE.FindStringSubmatch(m)
+		col, _ := strconv.Atoi(sub[2])
+		return sub[1] + "1:" + strconv.Itoa(max(col-len(wrapPrefix), 1))
+	})
+}
+
 func cleanParseError(err error) string {
 	s := err.Error()
 	// "workflow.js: Line 3:7 Unexpected token (and 2 more errors)"
-	s = strings.TrimPrefix(s, "workflow.js: ")
+	s = ownColumns(strings.TrimPrefix(s, "workflow.js: "))
 	if strings.Contains(s, "import") || strings.Contains(s, "reserved word") {
 		s += " (a workflow script cannot import modules or export anything but meta)"
 	}

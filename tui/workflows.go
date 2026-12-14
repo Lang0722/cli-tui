@@ -17,8 +17,8 @@ import (
 //
 //   - a row in the transcript when a run starts, is paused, resumed,
 //     stopped, completes or fails;
-//   - a footer line while runs are going ("1 workflow running · 12/41
-//     agents · /workflows to view");
+//   - a footer line while runs are going ("workflow audit running ·
+//     12/41 agents · /workflows to view");
 //   - /workflows: the session's runs and the saved workflows; Enter opens
 //     a run with its phases, agents and log, where Enter on an agent
 //     shows that agent's thread, and p / r / x / R / s / f pause, resume,
@@ -42,8 +42,14 @@ type wfRun struct {
 
 // wfView is the /workflows overlay: the list of runs, or one run.
 type wfView struct {
-	runID string // "" is the list
-	sel   int    // selected run, or agent row of the open run
+	runID string // the open run; "" is the list
+	// The list's cursor is on a run, not on a row: a run that starts
+	// while the list is open moves the rows, and the next key must still
+	// act on the run the user chose. listSel is where that run was, for
+	// when it is gone.
+	cursor  string
+	listSel int
+	sel     int // the agent row of the open run
 	// confirm is the action ("restart" or "forget") and run a first key
 	// press asked for: both throw work away, so they take a second press.
 	confirm wfConfirm
@@ -65,12 +71,43 @@ func (m *model) wfRun(id string) *wfRun {
 	return r
 }
 
+// cleanRun makes a run's free-form fields safe to draw. Statuses are
+// compared with the protocol's constants, which sanitizing leaves alone;
+// anything else a backend puts there must not reach the screen raw.
+func cleanRun(run protocol.WorkflowRun) protocol.WorkflowRun {
+	run.Status, run.Halting = sanitizeLine(run.Status), sanitizeLine(run.Halting)
+	return run
+}
+
+// wfOlder reports whether run a is a state from before run b: an earlier
+// start, or the same start at an earlier moment.
+func wfOlder(a, b protocol.WorkflowRun) bool {
+	if a.Execution != b.Execution {
+		return a.Execution < b.Execution
+	}
+	return a.UpdatedAt.Before(b.UpdatedAt)
+}
+
+// wfStatusLabel is the status as shown: a run being paused or stopped is
+// still running, and says so.
+func wfStatusLabel(run protocol.WorkflowRun) string {
+	if run.Status == protocol.WorkflowRunning {
+		switch run.Halting {
+		case protocol.WorkflowPaused:
+			return "pausing"
+		case protocol.WorkflowStopped:
+			return "stopping"
+		}
+	}
+	return run.Status
+}
+
 // restoreWorkflows starts the list over from what the backend says the
 // session's runs are (SessionConfigured.Workflows).
 func (m *model) restoreWorkflows(list []protocol.WorkflowRun) {
 	m.wf = wfState{}
 	for _, run := range list {
-		m.wfRun(run.ID).run = run
+		m.wfRun(run.ID).run = cleanRun(run)
 	}
 }
 
@@ -91,37 +128,46 @@ func (m *model) wfOrder() []*wfRun {
 }
 
 func (m *model) onWorkflowUpdated(e protocol.WorkflowUpdated) {
+	e.Run = cleanRun(e.Run)
+	warn := func() {
+		if w := strings.TrimSpace(e.Warning); w != "" {
+			m.commit(warningCell(m.st, w+" /workflows shows it and can pause or stop it."))
+		}
+	}
 	if m.replaying {
 		// Saved history holds the status changes: each is a row. What
 		// the runs are now comes with SessionConfigured.
 		m.commit(m.workflowRow(e.Run))
+		warn()
 		return
 	}
-	known := m.wf.runs[e.Run.ID] != nil
-	r := m.wfRun(e.Run.ID)
-	prev := r.run
-	r.run = e.Run
-	if e.Reset || !known && e.Run.Execution <= 1 && e.Run.Status == protocol.WorkflowRunning {
-		// The list starts here: everything about it will have been seen.
-		if e.Reset {
-			r.agents = map[int]protocol.WorkflowAgent{}
-		}
-		r.full = true
-	}
-	for _, a := range e.Agents {
-		r.agents[a.Seq] = a
-	}
-	for _, l := range e.Logs {
-		r.logs = append(r.logs, l)
-	}
-	if len(r.logs) > wfMaxLogs {
-		r.logs = append([]string(nil), r.logs[len(r.logs)-wfMaxLogs:]...)
-	}
-	if !known || prev.Status != e.Run.Status || prev.Execution != e.Run.Execution {
+	// A status change is a row, whether it happens now or is the record
+	// of one from the turn that is being caught up with.
+	if e.Transition {
 		m.commit(m.workflowRow(e.Run))
 	}
-	if w := strings.TrimSpace(e.Warning); w != "" {
-		m.commit(warningCell(m.st, w+" /workflows shows it and can pause or stop it."))
+	warn()
+	r, known := m.wf.runs[e.Run.ID]
+	if known && wfOlder(e.Run, r.run) {
+		return // such a record: what the run is now is already known
+	}
+	r = m.wfRun(e.Run.ID)
+	r.run = e.Run
+	switch {
+	case e.Reset:
+		// The list starts over here: everything about it will be seen.
+		r.agents = map[int]protocol.WorkflowAgent{}
+		r.full = true
+	case !known && e.Transition && e.Run.Execution <= 1 && e.Run.Status == protocol.WorkflowRunning:
+		r.full = true // a run that starts while the UI watches
+	}
+	for _, a := range e.Agents {
+		a.Status = sanitizeLine(a.Status)
+		r.agents[a.Seq] = a
+	}
+	r.logs = append(r.logs, e.Logs...)
+	if len(r.logs) > wfMaxLogs {
+		r.logs = append([]string(nil), r.logs[len(r.logs)-wfMaxLogs:]...)
 	}
 	m.clampWorkflowView()
 }
@@ -133,17 +179,24 @@ func (m *model) onWorkflowList(e protocol.WorkflowList) {
 	m.wf.saved = e.Saved
 	listed := map[string]bool{}
 	for _, run := range e.Runs {
+		run = cleanRun(run)
 		listed[run.ID] = true
+		if r, known := m.wf.runs[run.ID]; known && wfOlder(run, r.run) {
+			continue // the list was taken before the update that is held
+		}
 		m.wfRun(run.ID).run = run
 	}
-	for id := range m.wf.runs {
-		if !listed[id] {
-			delete(m.wf.runs, id) // forgotten
+	for id, r := range m.wf.runs {
+		// Not listed: forgotten. A run that is going cannot have been: a
+		// list without it was taken before it started.
+		if !listed[id] && r.run.Status != protocol.WorkflowRunning {
+			delete(m.wf.runs, id)
 		}
 	}
 	if r := m.wf.runs[e.RunID]; r != nil && e.RunID != "" {
 		r.agents = map[int]protocol.WorkflowAgent{}
 		for _, a := range e.Agents {
+			a.Status = sanitizeLine(a.Status)
 			r.agents[a.Seq] = a
 		}
 		r.full = true
@@ -204,6 +257,24 @@ func (m *model) workflowRow(run protocol.WorkflowRun) Cell {
 	return c
 }
 
+// listIndex is the row of the run the list's cursor is on. When that run
+// is gone (or the list was empty so far) the cursor takes the run that is
+// now at its place.
+func (v *wfView) listIndex(runs []*wfRun) int {
+	for i, r := range runs {
+		if r.run.ID == v.cursor {
+			v.listSel = i
+			return i
+		}
+	}
+	v.listSel = max(0, min(v.listSel, len(runs)-1))
+	v.cursor = ""
+	if len(runs) > 0 {
+		v.cursor = runs[v.listSel].run.ID
+	}
+	return v.listSel
+}
+
 // workflowTotals is "41 agents · 8 reused · 2 failed · 50.5K tokens · 1m 12s".
 func workflowTotals(run protocol.WorkflowRun) string {
 	parts := []string{plural(run.Agents, "agent")}
@@ -245,7 +316,7 @@ func (m *model) workflowsSummary() string {
 		return ""
 	case 1:
 		r := running[0].run
-		return fmt.Sprintf("workflow %s running · %d/%s · /workflows to view", sanitizeLine(r.Name), r.Done+r.Failed, plural(r.Agents, "agent"))
+		return fmt.Sprintf("workflow %s %s · %d/%s · /workflows to view", sanitizeLine(r.Name), wfStatusLabel(r), r.Done+r.Failed, plural(r.Agents, "agent"))
 	}
 	return fmt.Sprintf("%d workflows running · /workflows to view", len(running))
 }
@@ -255,6 +326,7 @@ func (m *model) workflowsSummary() string {
 func (m *model) openWorkflows() tea.Cmd {
 	m.closePopups()
 	m.wf.view = &wfView{}
+	m.wf.view.listIndex(m.wfOrder())   // the cursor is on a run from the start
 	m.submit(protocol.ListWorkflows{}) // old runs and the saved workflows
 	return nil
 }
@@ -264,16 +336,16 @@ func (m *model) clampWorkflowView() {
 	if v == nil {
 		return
 	}
-	n := len(m.wf.runs)
-	if v.runID != "" {
-		r := m.wf.runs[v.runID]
-		if r == nil {
-			v.runID, v.sel = "", 0 // forgotten while open
-		} else {
-			n = len(r.agents)
-		}
+	if v.runID == "" {
+		v.listIndex(m.wfOrder()) // the first runs to come take the cursor
+		return
 	}
-	v.sel = max(0, min(v.sel, n-1))
+	r := m.wf.runs[v.runID]
+	if r == nil {
+		v.cursor, v.runID, v.sel = v.runID, "", 0 // forgotten while open
+		return
+	}
+	v.sel = max(0, min(v.sel, len(r.agents)-1))
 }
 
 func wfStatusSpan(st *Styles, status string) Span {
@@ -323,11 +395,53 @@ func (m *model) workflowLines(w, maxH int) []Line {
 	return out
 }
 
+// The views are laid out against maxH, the lines the overlay may take:
+// the title, the selected row and the keys are always there, and what is
+// only nice to have (a subtitle, the saved list, phases, the log) is
+// given the lines that are left, most useful first.
+
 func (m *model) workflowListLines(w, maxH int) []Line {
 	st, v := m.st, m.wf.view
-	out := []Line{{}, L(P("  "), Sp("Workflows", &st.Bold)),
-		L(P("  "), Sp("Scripts that fan work out over many agents, in the background.", &st.Dim)), {}}
 	runs := m.wfOrder()
+	sel := v.listIndex(runs)
+	hint := []string{m.wfKey("list.cancel", "esc") + " close"}
+	if len(runs) > 0 {
+		hint = append(append([]string{m.wfKey("list.accept", "enter") + " open"}, wfActionHints(runs[sel].run)...), hint...)
+	}
+	foot := m.workflowHintLines(hint, w)
+	// Always: blank, title, blank, at least one row, blank, the keys.
+	left := maxH - 4 - len(foot) - 1
+	rows := min(max(len(runs), 1), 3) // up to three rows before anything optional
+	left -= rows - 1
+	// The saved workflows, as many as fit (five at most).
+	nSaved := 0
+	if cost := func(n int) int {
+		c := 2 + n
+		if n < len(m.wf.saved) {
+			c++ // "… more"
+		}
+		return c
+	}; len(m.wf.saved) > 0 {
+		for nSaved = min(len(m.wf.saved), 5); nSaved > 0 && cost(nSaved) > left; nSaved-- {
+		}
+		if nSaved > 0 {
+			left -= cost(nSaved)
+		}
+	}
+	subtitle := left > 0
+	if subtitle {
+		left--
+	}
+	room := max(1, rows+left)
+	if len(runs) > room {
+		room = max(1, room-1) // "… more"
+	}
+
+	out := []Line{{}, L(P("  "), Sp("Workflows", &st.Bold))}
+	if subtitle {
+		out = append(out, L(P("  "), Sp("Scripts that fan work out over many agents, in the background.", &st.Dim)))
+	}
+	out = append(out, Line{})
 	if len(runs) == 0 {
 		out = append(out, L(P("  "), Sp("No workflow has run in this session. Ask for one in your own words (\"use a workflow\").", &st.Italic)))
 	}
@@ -335,18 +449,17 @@ func (m *model) workflowListLines(w, maxH int) []Line {
 	for _, r := range runs {
 		nameW = max(nameW, strw(sanitizeLine(r.run.Name)))
 	}
-	// Room for the saved list and the hints below.
-	room := max(3, maxH-len(out)-4-min(len(m.wf.saved), 5)-2)
-	lo, hi := window(len(runs), v.sel, room)
+	nameW = min(nameW, max(12, w-44))
+	lo, hi := window(len(runs), sel, room)
 	for i := lo; i < hi; i++ {
 		run := runs[i].run
 		cursor, nameSt := "  ", st.Plain
-		if i == v.sel {
+		if i == sel {
 			cursor, nameSt = "› ", st.Accent
 		}
-		name := sanitizeLine(run.Name)
+		name := takeWidth(sanitizeLine(run.Name), nameW)
 		l := L(S(cursor, nameSt), wfStatusSpan(st, run.Status), P(" "), S(name, nameSt),
-			P(strings.Repeat(" ", nameW-strw(name)+2)), Sp(fmt.Sprintf("%-9s", run.Status), &st.Dim), P("  "))
+			P(strings.Repeat(" ", nameW-strw(name)+2)), Sp(fmt.Sprintf("%-9s", wfStatusLabel(run)), &st.Dim), P("  "))
 		progress := fmt.Sprintf("%d/%s", run.Done+run.Failed, plural(run.Agents, "agent"))
 		if run.Status == protocol.WorkflowCompleted {
 			progress = plural(run.Agents, "agent")
@@ -364,16 +477,12 @@ func (m *model) workflowListLines(w, maxH int) []Line {
 		}
 		out = append(out, l)
 	}
-	if hi < len(runs) {
-		out = append(out, L(P("    "), Sp(fmt.Sprintf("… %d more", len(runs)-hi), &st.Dim)))
+	if n := len(runs) - (hi - lo); n > 0 {
+		out = append(out, L(P("    "), Sp(fmt.Sprintf("… %d more", n), &st.Dim)))
 	}
-	if len(m.wf.saved) > 0 {
+	if nSaved > 0 {
 		out = append(out, Line{}, L(P("  "), Sp("Saved", &st.Bold), Sp("  run one with its slash command", &st.Dim)))
-		for i, s := range m.wf.saved {
-			if i == 5 {
-				out = append(out, L(P("    "), Sp(fmt.Sprintf("… %d more", len(m.wf.saved)-i), &st.Dim)))
-				break
-			}
+		for _, s := range m.wf.saved[:nSaved] {
 			l := L(P("    "), Sp("/"+sanitizeLine(s.Name), &st.Accent), Sp("  "+sanitizeLine(s.Scope), &st.Magenta))
 			if s.Error != "" {
 				l = append(l, Sp("  cannot run: "+sanitizeLine(s.Error), &st.Red))
@@ -382,16 +491,25 @@ func (m *model) workflowListLines(w, maxH int) []Line {
 			}
 			out = append(out, l)
 		}
+		if n := len(m.wf.saved) - nSaved; n > 0 {
+			out = append(out, L(P("    "), Sp(fmt.Sprintf("… %d more", n), &st.Dim)))
+		}
 	}
-	hint := "esc close"
-	if len(runs) > 0 {
-		hint = "enter open · " + wfActionHints(runs[v.sel].run) + " · esc close"
+	return append(append(out, Line{}), foot...)
+}
+
+// wfKey is the key bound to a list action, as the hints name it.
+func (m *model) wfKey(action, fallback string) string {
+	if m.keys != nil {
+		if k := m.keys.primary(action); k != "" {
+			return k
+		}
 	}
-	return append(out, Line{}, m.workflowHintLine(hint))
+	return fallback
 }
 
 // wfActionHints lists the keys that apply to a run in its state.
-func wfActionHints(run protocol.WorkflowRun) string {
+func wfActionHints(run protocol.WorkflowRun) []string {
 	var h []string
 	if run.Status == protocol.WorkflowRunning {
 		h = append(h, "p pause", "x stop")
@@ -407,7 +525,7 @@ func wfActionHints(run protocol.WorkflowRun) string {
 	if run.Status != protocol.WorkflowRunning {
 		h = append(h, "f forget")
 	}
-	return strings.Join(h, " · ")
+	return h
 }
 
 func currentPhase(run protocol.WorkflowRun) string {
@@ -453,14 +571,69 @@ func (r *wfRun) rows() []protocol.WorkflowAgent {
 
 func (m *model) workflowRunLines(r *wfRun, w, maxH int) []Line {
 	st, v, run := m.st, m.wf.view, r.run
+	rows := r.rows()
+	hint := append(wfActionHints(run), m.wfKey("list.cancel", "esc")+" back")
+	if len(rows) > 0 {
+		hint = append([]string{m.wfKey("list.accept", "enter") + " watch agent"}, hint...)
+	}
+	foot := m.workflowHintLines(hint, w)
+	errLine := strings.TrimSpace(sanitizeLine(run.Error))
+
+	// Always: blank, title, totals, the error, blank, "Agents", a few
+	// rows, blank, the keys.
+	left := maxH - 5 - len(foot) - 1
+	if errLine != "" {
+		left--
+	}
+	agentRows := min(max(len(rows), 1), 3)
+	left -= agentRows
+	if len(rows) > agentRows {
+		left -= 2 // "… above" and "… below"
+	}
+	take := func(n int) bool {
+		if n <= 0 || left < n {
+			return false
+		}
+		left -= n
+		return true
+	}
+	// Then, in this order: the phases (in one line if they do not fit one
+	// each), the description, the log, where the script is.
+	phases := 0 // 0 none, 1 one line, 2 a line each
+	if n := len(run.Phases); n > 0 {
+		switch {
+		case take(n + 1):
+			phases = 2
+		case workflowPhaseLine(run) != "" && take(2):
+			phases = 1
+		}
+	}
+	desc := strings.TrimSpace(sanitizeLine(run.Description))
+	showDesc := desc != "" && take(1)
+	nLogs := min(len(r.logs), 3)
+	for ; nLogs > 0 && !take(nLogs+2); nLogs-- {
+	}
+	var extra []Line
+	if run.Status != protocol.WorkflowRunning && run.ScriptPath != "" && take(1) {
+		note := ""
+		if run.Resumable {
+			note = "  (an edit counts on resume)"
+		}
+		extra = append(extra, L(P("  "), Sp("script  ", &st.Dim), Sp(sanitizeLine(tildePath(run.ScriptPath)), &st.Plain), Sp(note, &st.Dim)))
+	}
+	if res := strings.TrimSpace(sanitizeLine(run.Result)); res != "" && run.Status == protocol.WorkflowCompleted && take(1) {
+		extra = append(extra, L(P("  "), Sp("result  ", &st.Dim), Sp(res, &st.Plain)))
+	}
+	room := max(1, agentRows+max(left, 0))
+
 	title := L(P("  "), Sp("Workflow ", &st.Bold), S(sanitizeLine(run.Name), st.AccentB), P("  "),
-		wfStatusSpan(st, run.Status), Sp(" "+run.Status, &st.Plain))
+		wfStatusSpan(st, run.Status), Sp(" "+wfStatusLabel(run), &st.Plain))
 	if run.Execution > 1 {
 		title = append(title, Sp(fmt.Sprintf(" · start %d", run.Execution), &st.Dim))
 	}
 	out := []Line{{}, title}
-	if d := strings.TrimSpace(sanitizeLine(run.Description)); d != "" {
-		out = append(out, L(P("  "), Sp(d, &st.Dim)))
+	if showDesc {
+		out = append(out, L(P("  "), Sp(desc, &st.Dim)))
 	}
 	totals := fmt.Sprintf("%d/%s", run.Done+run.Failed, plural(run.Agents, "agent"))
 	for _, p := range []struct {
@@ -475,52 +648,50 @@ func (m *model) workflowRunLines(r *wfRun, w, maxH int) []Line {
 		totals += " · " + compactCount(run.Tokens) + " tokens"
 	}
 	out = append(out, L(P("  "), Sp(totals, &st.Plain)))
-	if e := strings.TrimSpace(sanitizeLine(run.Error)); e != "" {
-		out = append(out, L(P("  "), Sp(e, &st.Red)))
+	if errLine != "" {
+		out = append(out, L(P("  "), Sp(errLine, &st.Red)))
 	}
+	out = append(out, extra...)
 	out = append(out, Line{})
 
-	// Phases, with a bar each.
-	titleW := 0
-	for _, p := range run.Phases {
-		titleW = max(titleW, strw(sanitizeLine(p.Title)))
-	}
-	for _, p := range run.Phases {
-		mark := Sp("○", &st.Dim)
-		switch {
-		case p.Running > 0:
-			mark = Sp("●", &st.Accent)
-		case p.Agents > 0 && p.Done+p.Failed == p.Agents && p.Failed > 0:
-			mark = Sp("✗", &st.Red)
-		case p.Agents > 0 && p.Done == p.Agents:
-			mark = Sp("✓", &st.Green)
+	switch phases {
+	case 1:
+		out = append(out, L(P("  "), Sp(workflowPhaseLine(run), &st.Dim)), Line{})
+	case 2:
+		titleW := 0
+		for _, p := range run.Phases {
+			titleW = max(titleW, strw(sanitizeLine(p.Title)))
 		}
-		t := sanitizeLine(p.Title)
-		l := L(P("  "), mark, P(" "+t+strings.Repeat(" ", titleW-strw(t)+2)))
-		l = append(l, progressBar(st, p.Done, p.Failed, p.Agents, 16)...)
-		l = append(l, Sp(fmt.Sprintf(" %d/%d", p.Done+p.Failed, p.Agents), &st.Plain))
-		if p.Running > 0 {
-			l = append(l, Sp(fmt.Sprintf("  %d running", p.Running), &st.Dim))
+		titleW = min(titleW, max(8, w-40))
+		for _, p := range run.Phases {
+			mark := Sp("○", &st.Dim)
+			switch {
+			case p.Running > 0:
+				mark = Sp("●", &st.Accent)
+			case p.Agents > 0 && p.Done+p.Failed == p.Agents && p.Failed > 0:
+				mark = Sp("✗", &st.Red)
+			case p.Agents > 0 && p.Done == p.Agents:
+				mark = Sp("✓", &st.Green)
+			}
+			t := takeWidth(sanitizeLine(p.Title), titleW)
+			l := L(P("  "), mark, P(" "+t+strings.Repeat(" ", titleW-strw(t)+2)))
+			l = append(l, progressBar(st, p.Done, p.Failed, p.Agents, 16)...)
+			l = append(l, Sp(fmt.Sprintf(" %d/%d", p.Done+p.Failed, p.Agents), &st.Plain))
+			if p.Running > 0 {
+				l = append(l, Sp(fmt.Sprintf("  %d running", p.Running), &st.Dim))
+			}
+			if p.Failed > 0 {
+				l = append(l, Sp(fmt.Sprintf("  %d failed", p.Failed), &st.Red))
+			}
+			if d := strings.TrimSpace(sanitizeLine(p.Detail)); d != "" {
+				l = append(l, Sp("  "+d, &st.Dim))
+			}
+			out = append(out, l)
 		}
-		if p.Failed > 0 {
-			l = append(l, Sp(fmt.Sprintf("  %d failed", p.Failed), &st.Red))
-		}
-		out = append(out, l)
-	}
-	if len(run.Phases) > 0 {
 		out = append(out, Line{})
 	}
 
 	// Agents, a window around the selected one.
-	rows := r.rows()
-	var logLines []Line
-	if n := len(r.logs); n > 0 {
-		logLines = append(logLines, Line{}, L(P("  "), Sp("Log", &st.Bold)))
-		for _, l := range r.logs[max(0, n-3):] {
-			logLines = append(logLines, L(P("    "), Sp(sanitizeLine(l), &st.Dim)))
-		}
-	}
-	room := max(3, maxH-len(out)-len(logLines)-4)
 	head := L(P("  "), Sp("Agents", &st.Bold))
 	if !r.full && len(rows) < run.Agents {
 		head = append(head, Sp(fmt.Sprintf("  %d of %d loaded…", len(rows), run.Agents), &st.Dim))
@@ -563,27 +734,44 @@ func (m *model) workflowRunLines(r *wfRun, w, maxH int) []Line {
 	if hi < len(rows) {
 		out = append(out, L(P("    "), Sp(fmt.Sprintf("… %d below", len(rows)-hi), &st.Dim)))
 	}
-	out = append(out, logLines...)
-	hint := wfActionHints(run) + " · esc back"
-	if len(rows) > 0 {
-		hint = "enter watch agent · " + hint
+	if nLogs > 0 {
+		out = append(out, Line{}, L(P("  "), Sp("Log", &st.Bold)))
+		for _, l := range r.logs[len(r.logs)-nLogs:] {
+			out = append(out, L(P("    "), Sp(sanitizeLine(l), &st.Dim)))
+		}
 	}
-	return append(out, Line{}, m.workflowHintLine(hint))
+	return append(append(out, Line{}), foot...)
 }
 
-// workflowHintLine is the keys line, or the question a first press of R
-// or f asked.
-func (m *model) workflowHintLine(hint string) Line {
+// workflowHintLines is the keys, or the question a first press of R or f
+// asked, on as many lines as the width takes. A key and what it does
+// ("f forget") stay on one line.
+func (m *model) workflowHintLines(keys []string, w int) []Line {
 	st, c := m.st, m.wf.view.confirm
-	r := m.wf.runs[c.runID]
-	if r == nil {
-		return L(P("  "), Sp(hint, &st.Dim))
+	w = max(w, 20)
+	indent := L(P("  "))
+	if r := m.wf.runs[c.runID]; r != nil {
+		name := sanitizeLine(r.run.Name)
+		text := "Press R again to restart " + name + " from scratch: the results of its finished agents are not reused."
+		if c.action == protocol.WorkflowForget {
+			text = "Press f again to forget " + name + ": its script and the results of its agents are deleted."
+		}
+		return Wrap(L(Sp(text, &st.Yellow)), w, indent, indent)
 	}
-	name := sanitizeLine(r.run.Name)
-	if c.action == protocol.WorkflowForget {
-		return L(P("  "), Sp("Press f again to forget "+name+": its script and the results of its agents are deleted.", &st.Yellow))
+	var out []Line
+	line := ""
+	for _, k := range keys {
+		switch {
+		case line == "":
+			line = k
+		case 2+strw(line)+3+strw(k) <= w:
+			line += " · " + k
+		default:
+			out = append(out, L(P("  "), Sp(line, &st.Dim)))
+			line = k
+		}
 	}
-	return L(P("  "), Sp("Press R again to restart "+name+" from scratch: the results of its finished agents are not reused.", &st.Yellow))
+	return append(out, L(P("  "), Sp(line, &st.Dim)))
 }
 
 // progressBar is done (green), failed (red) and the rest of total, in
@@ -617,39 +805,52 @@ func (m *model) handleWorkflowKey(k tea.KeyPressMsg, act string) tea.Cmd {
 	runs := m.wfOrder()
 	var run *wfRun
 	var rows []protocol.WorkflowAgent
-	n := len(runs)
 	if v.runID != "" {
 		if run = m.wf.runs[v.runID]; run == nil {
 			v.runID = ""
 			return nil
 		}
 		rows = run.rows()
-		n = len(rows)
-	} else if v.sel < len(runs) {
-		run = runs[v.sel]
+	} else if len(runs) > 0 {
+		run = runs[v.listIndex(runs)]
+	}
+	// The letters the hints name come first: a keymap that gives one of
+	// them to a list action must not make the hint a lie.
+	key := k.String()
+	if run != nil && m.workflowLetter(key, run, asked) {
+		return nil
+	}
+	// Moving: over the agents of the open run, or over the runs.
+	move := func(to func(i, n int) int) {
+		if v.runID != "" {
+			if n := len(rows); n > 0 {
+				v.sel = max(0, min(n-1, to(v.sel, n)))
+			}
+			return
+		}
+		if n := len(runs); n > 0 {
+			v.listSel = max(0, min(n-1, to(v.listIndex(runs), n)))
+			v.cursor = runs[v.listSel].run.ID
+		}
 	}
 	switch act {
 	case "list.move_up":
-		if n > 0 {
-			v.sel = (v.sel + n - 1) % n
-		}
+		move(func(i, n int) int { return (i + n - 1) % n })
 		return nil
 	case "list.move_down":
-		if n > 0 {
-			v.sel = (v.sel + 1) % n
-		}
+		move(func(i, n int) int { return (i + 1) % n })
 		return nil
 	case "list.jump_top":
-		v.sel = 0
+		move(func(i, n int) int { return 0 })
 		return nil
 	case "list.jump_bottom":
-		v.sel = max(0, n-1)
+		move(func(i, n int) int { return n - 1 })
 		return nil
 	case "list.page_up":
-		v.sel = max(0, v.sel-10)
+		move(func(i, n int) int { return i - 10 })
 		return nil
 	case "list.page_down":
-		v.sel = max(0, min(n-1, v.sel+10))
+		move(func(i, n int) int { return i + 10 })
 		return nil
 	case "list.accept":
 		if v.runID == "" {
@@ -670,7 +871,7 @@ func (m *model) handleWorkflowKey(k tea.KeyPressMsg, act string) tea.Cmd {
 				} else if a.ThreadID != "" {
 					why = "ran before this session was opened here, so its transcript is not loaded"
 				}
-				m.commit(infoCell(m.st, fmt.Sprintf("Agent #%d (%s) %s.", a.Seq, a.Label, why)))
+				m.commit(infoCell(m.st, fmt.Sprintf("Agent #%d (%s) %s.", a.Seq, sanitizeLine(a.Label), why)))
 				return nil
 			}
 			m.wf.view = nil
@@ -680,26 +881,22 @@ func (m *model) handleWorkflowKey(k tea.KeyPressMsg, act string) tea.Cmd {
 	case "list.cancel":
 		if v.runID != "" {
 			// Back to the list, on the run that was open.
-			id := v.runID
-			v.runID, v.sel = "", 0
-			for i, r := range m.wfOrder() {
-				if r.run.ID == id {
-					v.sel = i
-				}
-			}
+			v.cursor, v.runID, v.sel = v.runID, "", 0
 			return nil
 		}
 		m.wf.view = nil
 		return nil
 	}
-	key := k.String()
 	if key == "ctrl+c" {
 		m.wf.view = nil
-		return nil
 	}
-	if run == nil {
-		return nil
-	}
+	return nil
+}
+
+// workflowLetter carries out one of the run keys (p r x R s S f). It
+// reports whether key is one of them, applicable now or not.
+func (m *model) workflowLetter(key string, run *wfRun, asked wfConfirm) bool {
+	v := m.wf.view
 	control := func(action, scope string) {
 		m.submit(protocol.WorkflowControl{RunID: run.run.ID, Action: action, Scope: scope})
 	}
@@ -734,6 +931,8 @@ func (m *model) handleWorkflowKey(k tea.KeyPressMsg, act string) tea.Cmd {
 		if !running {
 			confirmed(protocol.WorkflowForget)
 		}
+	default:
+		return false
 	}
-	return nil
+	return true
 }

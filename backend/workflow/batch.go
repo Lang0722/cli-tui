@@ -15,7 +15,8 @@ type Batch struct {
 	// the agent list starts over with Agents.
 	Reset bool
 	// Transition says the run's status changed (it started, was paused,
-	// ended, …). A batch with a transition is delivered at once.
+	// ended, …): a line for the conversation. A batch with a transition
+	// is delivered at once, and so is one whose Run.Halting changed.
 	Transition bool
 	Logs       []string
 	Warnings   []string
@@ -41,13 +42,15 @@ type Batcher struct {
 }
 
 type runMark struct {
-	status Status
-	exec   int
+	status  Status
+	halting Status
+	exec    int
 }
 
 type pendingBatch struct {
 	b      Batch
 	agents map[int]AgentState
+	urgent bool // deliver at once
 }
 
 // NewBatcher returns a Batcher that calls sink. An interval of 0 means
@@ -72,13 +75,16 @@ func (b *Batcher) Event(ev Event) {
 	if !known || last.status != ev.Run.Status || last.exec != ev.Run.Execution {
 		p.b.Transition = true
 	}
+	if known && last.halting != ev.Run.Halting {
+		p.urgent = true
+	}
 	if ((known && last.exec != ev.Run.Execution) || (!known && ev.Run.Execution > 1)) && !p.b.Reset {
 		// A new execution (also of a run from before this Batcher
 		// existed): rows of the old one are gone.
 		p.b.Reset = true
 		p.agents = map[int]AgentState{}
 	}
-	b.status[ev.Run.ID] = runMark{ev.Run.Status, ev.Run.Execution}
+	b.status[ev.Run.ID] = runMark{ev.Run.Status, ev.Run.Halting, ev.Run.Execution}
 	switch ev.Kind {
 	case EventAgent:
 		if ev.Agent != nil {
@@ -89,7 +95,7 @@ func (b *Batcher) Event(ev Event) {
 	case EventWarning:
 		p.b.Warnings = append(p.b.Warnings, ev.Message)
 	}
-	now := p.b.Transition || len(p.b.Warnings) > 0
+	now := p.b.Transition || p.urgent || len(p.b.Warnings) > 0
 	if !now && b.timer == nil {
 		b.timer = time.AfterFunc(b.interval, b.Flush)
 	}

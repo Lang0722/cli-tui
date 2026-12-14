@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/dop251/goja"
@@ -40,14 +40,15 @@ type execution struct {
 	haltTo Status
 
 	// Loop goroutine only.
-	calls   int            // agent() calls so far
-	live    int            // of which not replayed
-	pending int            // live calls whose result has not come back
-	reuse   bool           // journal results may still be used
-	occ     map[string]int // calls so far per content hash
-	phase   string         // the current phase() title
-	fatal   error          // a limit was hit: the run fails
-	parse   goja.Callable  // JSON.parse
+	calls   int             // agent() calls so far
+	live    int             // of which not replayed
+	pending int             // live calls whose result has not come back
+	reuse   bool            // the first stretch: journal results are used
+	used    map[string]bool // identities the first stretch called
+	occ     map[string]int  // calls so far per content hash
+	phase   string          // the current phase() title
+	fatal   error           // a limit was hit: the run fails
+	parse   goja.Callable   // JSON.parse
 	schemas map[string]*jsonschema.Resolved
 }
 
@@ -59,7 +60,7 @@ func newExecution(e *Engine, r *run, before map[string]*prior, j *journal) *exec
 		e: e, r: r, script: r.script, ctx: ctx, cancel: cancel,
 		jobs: make(chan func() error), loopExit: make(chan struct{}),
 		slots: &slots{free: e.cfg.MaxConcurrent}, journal: j, before: before,
-		reuse: true, occ: map[string]int{}, schemas: map[string]*jsonschema.Resolved{},
+		reuse: true, used: map[string]bool{}, occ: map[string]int{}, schemas: map[string]*jsonschema.Resolved{},
 	}
 }
 
@@ -68,6 +69,9 @@ func newExecution(e *Engine, r *run, before map[string]*prior, j *journal) *exec
 func (x *execution) haltLocked(to Status) {
 	if x.haltTo == "" {
 		x.haltTo = to
+		// Shown until the agents have returned and the run has its status.
+		x.r.st.Halting, x.r.st.UpdatedAt = to, x.e.cfg.Now()
+		x.e.emitLocked(x.r, EventRun, nil, "")
 		x.cancel()
 	}
 }
@@ -75,14 +79,14 @@ func (x *execution) haltLocked(to Status) {
 // run is the loop goroutine.
 func (x *execution) run() {
 	var (
-		result  goja.Value
+		result  json.RawMessage
 		err     error
 		settled bool
 		main    *goja.Promise // the script's own promise
 	)
 	defer func() {
 		if p := recover(); p != nil {
-			err, settled = fmt.Errorf("workflow runtime panic: %v", p), true
+			result, err, settled = nil, fmt.Errorf("workflow runtime panic: %v", p), true
 		}
 		x.finish(result, err, settled)
 	}()
@@ -95,7 +99,7 @@ func (x *execution) run() {
 	defer stopWatch()
 
 	if err = x.install(); err != nil {
-		settled = true
+		settled = x.ctx.Err() == nil
 		return
 	}
 	fnVal, rerr := x.vm.RunProgram(x.script.program)
@@ -118,6 +122,7 @@ func (x *execution) run() {
 		if x.ctx.Err() != nil || x.fatal != nil {
 			return // halted: what was cut off is not the script's mistake
 		}
+		defer func() { recover() }() // a log line must not fail the run
 		n := 0
 		for p := range unhandled {
 			if p == main {
@@ -142,10 +147,13 @@ func (x *execution) run() {
 		err, settled = errors.New("workflow: the script did not run as an async function"), true
 		return
 	}
+	x.endFirstStretch(promise.State() == goja.PromiseStatePending)
 	for {
 		switch promise.State() {
 		case goja.PromiseStateFulfilled:
-			result, settled = promise.Result(), true
+			result, err = x.resultJSON(promise.Result())
+			// A halt can cut the writing of the result off, too.
+			settled = err == nil || x.ctx.Err() == nil
 			return
 		case goja.PromiseStateRejected:
 			err, settled = errors.New(x.describe(promise.Result())), true
@@ -214,11 +222,18 @@ func (x *execution) scriptError(err error) error {
 
 // describe words a thrown value: "TypeError: x is not a function
 // (workflow.js:12:7)".
-func (x *execution) describe(v goja.Value) string {
+func (x *execution) describe(v goja.Value) (msg string) {
 	if v == nil {
 		return "the script failed"
 	}
-	msg := v.String()
+	// An object with no string form (Object.create(null)) panics in
+	// String().
+	defer func() {
+		if recover() != nil {
+			msg = "the script threw a value that has no text form"
+		}
+	}()
+	msg = v.String()
 	if o, ok := v.(*goja.Object); ok {
 		if strings.HasPrefix(msg, "[object ") {
 			// throw { code: 7 }: show the object, not "[object Object]".
@@ -234,7 +249,7 @@ func (x *execution) describe(v goja.Value) string {
 					if j := strings.IndexByte(pos, '('); j >= 0 {
 						pos = pos[:j]
 					}
-					msg += " (" + strings.TrimSpace(pos) + ")"
+					msg += " (" + ownColumns(strings.TrimSpace(pos)) + ")"
 					break
 				}
 			}
@@ -398,8 +413,9 @@ func (x *execution) jsAgent(prompt, rawOptions string) goja.Value {
 	promise, resolve, _ := x.vm.NewPromise()
 	r := x.r
 
-	if x.reuse && before != nil && before.done {
+	if x.reuse && before != nil {
 		// Answered from the journal: no agent runs.
+		x.used[key] = true
 		a.Status, a.Replayed, a.ThreadID, a.Tokens = AgentDone, true, before.entry.Thread, before.entry.Tokens
 		r.mu.Lock()
 		r.agents = append(r.agents, a)
@@ -413,15 +429,11 @@ func (x *execution) jsAgent(prompt, rawOptions string) goja.Value {
 		}
 		r.st.UpdatedAt = cfg.Now()
 		x.e.emitLocked(r, EventAgent, a, "")
+		exec := r.st.Execution
 		r.mu.Unlock()
+		x.journal.append(journalEntry{T: "use", Key: key, Seq: a.Seq, Exec: exec, Label: a.Label, Phase: a.Phase, Prompt: a.Prompt, Tokens: a.Tokens, Thread: a.ThreadID})
 		resolve(x.value(before.entry.Text, before.entry.Output, rs != nil))
 		return x.vm.ToValue(promise)
-	}
-	// A call the journal has never seen, or one that failed, may change
-	// what the calls after it should do: from here on everything runs. A
-	// call that was only interrupted does not end reuse.
-	if before == nil || before.failed {
-		x.reuse = false
 	}
 
 	x.live++
@@ -442,7 +454,7 @@ func (x *execution) jsAgent(prompt, rawOptions string) goja.Value {
 	}
 	exec := r.st.Execution
 	r.mu.Unlock()
-	x.journal.append(journalEntry{T: "call", Key: key, Seq: a.Seq, Exec: exec, Label: a.Label, Phase: a.Phase})
+	x.journal.append(journalEntry{T: "call", Key: key, Seq: a.Seq, Exec: exec, Label: a.Label, Phase: a.Phase, Prompt: a.Prompt})
 
 	req := AgentRequest{
 		RunID: r.st.ID, Workflow: x.script.Meta.Name, Seq: a.Seq, Label: a.Label, Phase: a.Phase,
@@ -452,7 +464,7 @@ func (x *execution) jsAgent(prompt, rawOptions string) goja.Value {
 	// called agent().
 	slot := x.slots.request()
 	x.wg.Add(1)
-	go x.runAgent(a, key, req, rs, o, slot, resolve)
+	go x.runAgent(a, key, exec, req, rs, o, slot, resolve)
 	return x.vm.ToValue(promise)
 }
 
@@ -526,7 +538,7 @@ type outcome struct {
 
 // runAgent runs one call on its own goroutine: wait for a slot, spawn,
 // check the output, and hand the result to the loop.
-func (x *execution) runAgent(a *AgentState, key string, req AgentRequest, rs *jsonschema.Resolved, o callOptions, slot chan struct{}, resolve func(any) error) {
+func (x *execution) runAgent(a *AgentState, key string, exec int, req AgentRequest, rs *jsonschema.Resolved, o callOptions, slot chan struct{}, resolve func(any) error) {
 	defer x.wg.Done()
 	select {
 	case <-slot:
@@ -547,9 +559,9 @@ func (x *execution) runAgent(a *AgentState, key string, req AgentRequest, rs *js
 		x.setAgent(a, func() { a.Status = AgentInterrupted })
 		return
 	}
-	// The journal is written here, not in the loop: an agent that
-	// finishes while the run is being paused still counts on resume.
-	entry := journalEntry{Key: key, Seq: a.Seq, Text: out.text, Output: out.output, Tokens: out.tokens}
+	// The journal is written here, not in the loop: the result is on
+	// disk before the script can act on it.
+	entry := journalEntry{Key: key, Seq: a.Seq, Exec: exec, Text: out.text, Output: out.output, Tokens: out.tokens}
 	x.setAgent(a, func() {
 		entry.Thread = a.ThreadID
 		a.Tokens, a.FinishedAt = out.tokens, x.e.cfg.Now()
@@ -591,6 +603,12 @@ func (x *execution) attempts(a *AgentState, req AgentRequest, rs *jsonschema.Res
 		x.setAgent(a, func() { a.Attempt = req.Attempt })
 		res, err, stalled := x.spawn(a, req, o)
 		out.tokens += res.Tokens
+		if x.ctx.Err() != nil {
+			// The run was paused or stopped while the agent ran. Whatever
+			// came back may be cut short, even without an error: it does
+			// not count, and the agent runs again on resume.
+			return out, true
+		}
 		if err == nil && !stalled {
 			if rs == nil {
 				out.text = res.Text
@@ -608,9 +626,6 @@ func (x *execution) attempts(a *AgentState, req AgentRequest, rs *jsonschema.Res
 			}
 			req.Feedback = verr.Error()
 			continue
-		}
-		if x.ctx.Err() != nil {
-			return out, true
 		}
 		var limit *RateLimitError
 		switch {
@@ -650,12 +665,27 @@ func (x *execution) spawn(a *AgentState, req AgentRequest, o callOptions) (res A
 		ctx, c = context.WithTimeout(ctx, o.timeout)
 		defer c()
 	}
-	var last atomic.Int64
-	last.Store(time.Now().UnixNano())
-	var stall atomic.Bool
-	req.Heartbeat = func() { last.Store(time.Now().UnixNano()) }
+	var (
+		mu    sync.Mutex
+		over  bool         // Spawn has returned: the callbacks do nothing
+		last  = time.Now() // the latest sign of life
+		stall bool
+	)
+	req.Heartbeat = func() {
+		x.e.beats.Store(true)
+		mu.Lock()
+		if !over {
+			last = time.Now()
+		}
+		mu.Unlock()
+	}
 	req.Started = func(threadID string) {
-		x.setAgent(a, func() { a.ThreadID = threadID })
+		mu.Lock()
+		ok := !over
+		mu.Unlock()
+		if ok {
+			x.setAgent(a, func() { a.ThreadID = threadID })
+		}
 	}
 	if o.stall > 0 {
 		go func() {
@@ -667,8 +697,15 @@ func (x *execution) spawn(a *AgentState, req AgentRequest, o callOptions) (res A
 				case <-ctx.Done():
 					return
 				case <-t.C:
-					if time.Since(time.Unix(0, last.Load())) > o.stall {
-						stall.Store(true)
+					mu.Lock()
+					// A harness that never sends heartbeats is not watched:
+					// its silence says nothing.
+					silent := x.e.beats.Load() && time.Since(last) > o.stall
+					if silent {
+						stall = true
+					}
+					mu.Unlock()
+					if silent {
 						cancel()
 						return
 					}
@@ -684,11 +721,20 @@ func (x *execution) spawn(a *AgentState, req AgentRequest, o callOptions) (res A
 		}()
 		res, err = x.e.cfg.Spawner.Spawn(ctx, req)
 	}()
-	if stall.Load() && x.ctx.Err() == nil {
+	mu.Lock()
+	over = true
+	stalled = stall
+	mu.Unlock()
+	if x.ctx.Err() != nil {
+		return res, err, false // halted: the caller drops it
+	}
+	if stalled {
 		return res, err, true
 	}
-	if err != nil && o.timeout > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) && x.ctx.Err() == nil {
-		err = fmt.Errorf("timed out after %s", o.timeout)
+	if o.timeout > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		// Cut off by the timeout: what came back, if anything, is not
+		// the agent's answer.
+		return res, fmt.Errorf("timed out after %s", o.timeout), false
 	}
 	return res, err, false
 }
@@ -699,6 +745,9 @@ func (x *execution) setAgent(a *AgentState, change func()) {
 	r := x.r
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.exec != x {
+		return // a late call from an execution that is over
+	}
 	before := *a
 	change()
 	if a.Status != before.Status {
@@ -744,11 +793,7 @@ func (x *execution) note(msg string) {
 
 // finish ends the execution: agents are cancelled and waited for, then
 // the run gets its final status.
-func (x *execution) finish(result goja.Value, err error, settled bool) {
-	var resultJSON json.RawMessage
-	if settled && err == nil && result != nil && !goja.IsUndefined(result) {
-		resultJSON = x.resultJSON(result)
-	}
+func (x *execution) finish(resultJSON json.RawMessage, err error, settled bool) {
 	x.cancel()
 	close(x.loopExit)
 	x.wg.Wait()
@@ -768,26 +813,71 @@ func (x *execution) finish(result goja.Value, err error, settled bool) {
 	default:
 		st.Status, st.Error, st.FinishedAt = StatusFailed, "the run ended unexpectedly", now
 	}
-	st.UpdatedAt = now
+	st.UpdatedAt, st.Halting = now, ""
 	r.exec = nil
-	saveState(r.dir, *st)
+	if r.lock != nil {
+		r.lock.Close() // another engine may take the run from here
+		r.lock = nil
+	}
+	if werr := r.saveLocked(); werr != nil {
+		st.Logs = appendLog(st.Logs, "The run's state could not be saved: "+werr.Error())
+	}
 	x.e.emitLocked(r, EventRun, nil, "")
 	close(r.ended)
 	r.mu.Unlock()
 }
 
-// resultJSON is the script's return value as JSON.
-func (x *execution) resultJSON(v goja.Value) json.RawMessage {
-	x.vm.ClearInterrupt()
-	if fn, ok := goja.AssertFunction(x.vm.GlobalObject().Get("JSON").ToObject(x.vm).Get("stringify")); ok {
-		if s, err := fn(goja.Undefined(), v); err == nil && s != nil && !goja.IsUndefined(s) {
-			return json.RawMessage(s.String())
-		}
+// resultJSON is the script's return value as JSON: nil when it returned
+// nothing (undefined, or a function), an error when the value has no
+// JSON form. The model gets the result as text, so a value that cannot
+// be written is a mistake in the script, to correct and resume.
+func (x *execution) resultJSON(v goja.Value) (json.RawMessage, error) {
+	if v == nil || goja.IsUndefined(v) {
+		return nil, nil
 	}
-	// A cycle, a BigInt or a function: there is no JSON for it.
-	x.jsLog("The script's return value is not JSON (a cycle, a BigInt or a function?): its text form was kept instead.")
-	b, _ := json.Marshal(v.String())
-	return b
+	x.vm.ClearInterrupt()
+	fn, ok := goja.AssertFunction(x.vm.GlobalObject().Get("JSON").ToObject(x.vm).Get("stringify"))
+	if !ok {
+		return nil, errors.New("JSON.stringify is gone: the script replaced it")
+	}
+	s, err := fn(goja.Undefined(), v)
+	if err != nil {
+		var ex *goja.Exception
+		msg := err.Error()
+		if errors.As(err, &ex) {
+			msg = x.describe(ex.Value())
+		}
+		return nil, fmt.Errorf("the script's return value cannot be written as JSON (%s). Return plain objects, arrays, strings and numbers", msg)
+	}
+	if s == nil || goja.IsUndefined(s) {
+		return nil, nil
+	}
+	return json.RawMessage(s.String()), nil
+}
+
+// endFirstStretch is called when the script first comes to rest: every
+// call the journal could answer has been made, and whatever is still to
+// come runs for real. Saved results that were not reached are behind an
+// agent that runs now, so they are dropped for good (see journal.go).
+// pending says the script is still going.
+func (x *execution) endFirstStretch(pending bool) {
+	x.reuse = false
+	if x.ctx.Err() != nil || x.fatal != nil {
+		return // cut off: the journal keeps holding, and discards
+	}
+	var drop []string
+	if pending && x.pending > 0 {
+		for key := range x.before {
+			if !x.used[key] {
+				drop = append(drop, key)
+			}
+		}
+		sort.Strings(drop)
+	}
+	x.r.mu.Lock()
+	exec := x.r.st.Execution
+	x.r.mu.Unlock()
+	x.journal.release(drop, exec)
 }
 
 // labelFrom makes a progress label from a prompt: its first line, cut
